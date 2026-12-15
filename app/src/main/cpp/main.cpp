@@ -15,9 +15,14 @@
 #include <algorithm>
 #include <condition_variable>
 #include <mutex>
+#include <csignal>
+#include <cxxabi.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <exception>
 
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "XComEnforcer", __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "XComEnforcer", __VA_ARGS__)
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "XCOM_PORT", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "XCOM_PORT", __VA_ARGS__)
 
 using namespace xcom;
 
@@ -48,6 +53,15 @@ struct AppState {
     Renderer renderer;
     Game game;
     bool gameInited = false;
+    // Background loading state (loading thread writes, render reads).
+    std::atomic<bool> loadStarted{false};
+    std::atomic<bool> loadDone{false};
+    std::atomic<bool> loadOk{false};
+    std::mutex statusMu;
+    std::string statusLine = "Searching for X-COM Enforcer files";
+    std::string loadFailure;
+    pthread_t loadThread{};
+    bool loadThreadStarted = false;
     std::string assetRoot;
     std::string logPath;
 
@@ -130,13 +144,106 @@ std::vector<std::string> AssetCandidates(ANativeActivity* act) {
 
 std::string ResolveAssetRoot(ANativeActivity* act) {
     for (auto& c : AssetCandidates(act)) {
+        Logger::Inst().Log("main", "checking asset path: " + c);
         if (IsAssetRoot(c)) {
             Logger::Inst().Log("main", "asset root found: " + c);
             return c;
         }
     }
-    Logger::Inst().Log("main", "no asset root found; picker required");
+    Logger::Inst().Log("main", "no asset root found; expected /sdcard/XCOMEnforcer with Maps, Textures, Sounds, System");
     return "";
+}
+
+void SetStatusLine(AppState* app, const std::string& line) {
+    std::lock_guard<std::mutex> lk(app->statusMu);
+    app->statusLine = line;
+}
+
+void* LoadThreadMain(void* arg) {
+    AppState* app = static_cast<AppState*>(arg);
+    Logger::Inst().Log("main", "loading thread started");
+    SetStatusLine(app, "Searching for X-COM Enforcer files");
+    app->game.SetProgressCallback([app](const std::string& m) { SetStatusLine(app, m); });
+    if (app->assetRoot.empty()) {
+        SetStatusLine(app, "No game files found - place files in /sdcard/XCOMEnforcer");
+        Logger::Inst().Log("main", "loading skipped: no asset root");
+        app->loadOk = false;
+        app->loadDone = true;
+        return nullptr;
+    }
+    bool ok = false;
+    try {
+        ok = app->game.Init(app->assetRoot);
+    } catch (const std::exception& e) {
+        Logger::Inst().Log("crash", std::string("exception during game load: ") + e.what());
+        ok = false;
+    } catch (...) {
+        Logger::Inst().Log("crash", "unknown exception during game load");
+        ok = false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(app->statusMu);
+        app->loadFailure = app->game.FailureReason();
+    }
+    if (!ok) {
+        std::string f;
+        { std::lock_guard<std::mutex> lk(app->statusMu); f = app->loadFailure; }
+        if (f.empty()) f = "Game load failed - check crash_log.txt";
+        SetStatusLine(app, f);
+        Logger::Inst().Log("main", "game load failed: " + f);
+    } else {
+        SetStatusLine(app, "Ready");
+        Logger::Inst().Log("main", "game load finished");
+    }
+    app->loadOk = ok;
+    app->loadDone = true;
+    return nullptr;
+}
+
+void StartLoading(AppState* app) {
+    if (app->loadStarted.exchange(true)) return;
+    if (pthread_create(&app->loadThread, nullptr, LoadThreadMain, app) == 0) {
+        app->loadThreadStarted = true;
+        Logger::Inst().Log("main", "loading thread created");
+    } else {
+        Logger::Inst().Log("main", "failed to create loading thread");
+        app->loadStarted = false;
+    }
+}
+
+// Crash handler. Writes with raw write(2) only: no malloc, no locks, so it
+// is safe to run from a signal handler.
+void CrashSignalHandler(int sig) {
+    const char msg1[] = "[crash] fatal signal received, see tombstone\n";
+    (void)!::write(2, msg1, sizeof(msg1) - 1);
+    char buf[128];
+    int n = std::snprintf(buf, sizeof(buf), "[crash] signal %d\n", sig);
+    if (n > 0) (void)!::write(2, buf, (size_t)n);
+    if (gApp && !gApp->logPath.empty()) {
+        int fd = ::open(gApp->logPath.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) {
+            (void)!::write(fd, buf, (size_t)n);
+            ::fsync(fd);
+            ::close(fd);
+        }
+    }
+    struct sigaction sa;
+    std::memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_DFL;
+    sigemptyset(&sa.sa_mask);
+    sigaction(sig, &sa, nullptr);
+    std::raise(sig);
+}
+
+void InstallCrashHandler() {
+    struct sigaction sa;
+    std::memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = CrashSignalHandler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    const int sigs[] = {SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE};
+    for (int s : sigs) sigaction(s, &sa, nullptr);
+    Logger::Inst().Log("crash", "crash handler installed");
 }
 
 // Called with inputMu held.
@@ -337,12 +444,12 @@ void* RenderThreadMain(void* arg) {
                         std::lock_guard<std::mutex> lk2(app->mu);
                         app->eglOwned = true;
                     }
-                    if (!app->gameInited && !app->assetRoot.empty()) {
-                        app->gameInited = app->game.Init(app->assetRoot);
-                        if (!app->gameInited) {
-                            Logger::Inst().Log("main", "game init failed: " + app->game.FailureReason());
-                        }
-                    }
+                    // First frame at once: dark blue clear + status screen.
+                    // Game files load on the loading thread, never here.
+                    app->renderer.DrawStatusScreen("X-COM ENFORCER", "Starting", -1.0f);
+                    xcom::XCom_SwapBuffers(app->renderer);
+                    Logger::Inst().Log("main", "first status frame presented");
+                    StartLoading(app);
                 } else {
                     Logger::Inst().Log("main", "renderer init failed");
                 }
@@ -383,12 +490,20 @@ void* RenderThreadMain(void* arg) {
         float dt = static_cast<float>(dtD);
 
         InputState input = SnapshotInput(app);
-        if (app->gameInited) {
+        bool loading = !app->loadDone.load();
+        if (app->loadDone.load() && app->loadOk.load()) app->gameInited = true;
+        if (app->gameInited && !loading) {
             app->game.Update(dt, input);
             app->game.Render(app->renderer);
         } else {
-            glClearColor(0.02f, 0.03f, 0.06f, 1.0f);
-            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            std::string line;
+            {
+                std::lock_guard<std::mutex> sl(app->statusMu);
+                line = app->statusLine;
+            }
+            if (app->loadDone.load() && !app->loadOk.load() && app->assetRoot.empty())
+                line = "No game files found - place in /sdcard/XCOMEnforcer";
+            app->renderer.DrawStatusScreen("X-COM ENFORCER", line, -1.0f);
         }
         // Present exactly once per frame (interval 0 = uncapped).
         xcom::XCom_SwapBuffers(app->renderer);
@@ -544,6 +659,10 @@ void OnDestroy(ANativeActivity* activity) {
         pthread_join(app->thread, nullptr);
         app->threadStarted = false;
     }
+    if (app->loadThreadStarted) {
+        pthread_join(app->loadThread, nullptr);
+        app->loadThreadStarted = false;
+    }
     app->game.Shutdown();
     app->renderer.Shutdown();
     Logger::Inst().Log("main", "onDestroy complete");
@@ -638,6 +757,8 @@ extern "C" void ANativeActivity_onCreate(ANativeActivity* activity, void* savedS
         app->logPath = dir + "/crash_log.txt";
         Logger::Inst().Init(app->logPath);
     }
+    InstallCrashHandler();
+    Logger::Inst().Log("main", "ANativeActivity_onCreate done - starting render thread");
 
     // ABI + memory diagnostics.
     {
@@ -661,13 +782,21 @@ extern "C" void ANativeActivity_onCreate(ANativeActivity* activity, void* savedS
     // WindowManager.LayoutParams.preferredDisplayModeId.
 
     // Asset root: auto-detect (Limrun/ADB pushed files bypass picker).
+    // Synchronous stat checks only; heavy file parsing runs later on the
+    // loading thread while the render thread shows the status screen.
     app->assetRoot = ResolveAssetRoot(activity);
+    if (app->assetRoot.empty())
+        SetStatusLine(app, "No game files found - place in /sdcard/XCOMEnforcer");
+    else
+        SetStatusLine(app, "Searching for X-COM Enforcer files");
 
     // Start the uncapped render/game loop on its own thread and return so the
     // Java main thread can deliver window/input callbacks.
     if (pthread_create(&app->thread, nullptr, RenderThreadMain, app) == 0) {
         app->threadStarted = true;
+        Logger::Inst().Log("main", "render thread created");
     } else {
         Logger::Inst().Log("main", "failed to start render thread");
     }
+    Logger::Inst().Log("main", "ANativeActivity_onCreate returning");
 }

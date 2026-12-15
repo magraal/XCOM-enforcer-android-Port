@@ -3,6 +3,7 @@
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
 #include <android/log.h>
+#include <android/native_window.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -16,6 +17,7 @@ namespace xcom {
 
 // =============================================================== Renderer
 struct RendererNative {
+    ANativeWindow* window = nullptr; // acquired in Init, released in Shutdown
     EGLDisplay display = EGL_NO_DISPLAY;
     EGLSurface surface = EGL_NO_SURFACE;
     EGLContext context = EGL_NO_CONTEXT;
@@ -93,6 +95,11 @@ static const char* kHudFrag =
 
 static GLuint CompileShader(GLenum type, const char* src) {
     GLuint sh = glCreateShader(type);
+    if (!sh) {
+        Logger::Inst().Log("shader", "glCreateShader returned 0 for type=" + std::to_string(type) +
+                                     " glError=0x" + std::to_string(glGetError()));
+        return 0;
+    }
     glShaderSource(sh, 1, &src, nullptr);
     glCompileShader(sh);
     GLint ok = 0;
@@ -100,17 +107,26 @@ static GLuint CompileShader(GLenum type, const char* src) {
     if (!ok) {
         char buf[1024] = {0};
         glGetShaderInfoLog(sh, sizeof(buf), nullptr, buf);
-        Logger::Inst().Log("shader", buf);
+        Logger::Inst().Log("shader", (type == GL_VERTEX_SHADER ? "vertex" : "fragment") +
+                                     std::string(" shader compile failed: ") + buf +
+                                     " glError=0x" + std::to_string(glGetError()));
         glDeleteShader(sh);
         return 0;
     }
+    Logger::Inst().Log("shader", std::string(type == GL_VERTEX_SHADER ? "vertex" : "fragment") +
+                                 " shader compiled");
     return sh;
 }
 
 static GLuint LinkProgram(const char* vsSrc, const char* fsSrc) {
     GLuint vs = CompileShader(GL_VERTEX_SHADER, vsSrc);
     GLuint fs = CompileShader(GL_FRAGMENT_SHADER, fsSrc);
-    if (!vs || !fs) return 0;
+    if (!vs || !fs) {
+        Logger::Inst().Log("shader", "program link skipped: shader compile failed");
+        if (vs) glDeleteShader(vs);
+        if (fs) glDeleteShader(fs);
+        return 0;
+    }
     GLuint p = glCreateProgram();
     glAttachShader(p, vs);
     glAttachShader(p, fs);
@@ -122,59 +138,115 @@ static GLuint LinkProgram(const char* vsSrc, const char* fsSrc) {
     if (!ok) {
         char buf[1024] = {0};
         glGetProgramInfoLog(p, sizeof(buf), nullptr, buf);
-        Logger::Inst().Log("shader", buf);
+        Logger::Inst().Log("shader", std::string("program link failed: ") + buf +
+                                     " glError=0x" + std::to_string(glGetError()));
         glDeleteProgram(p);
         return 0;
     }
+    Logger::Inst().Log("shader", "program linked");
     return p;
 }
 
+static std::string EglError(int e) {
+    switch (e) {
+        case EGL_SUCCESS: return "EGL_SUCCESS";
+        case EGL_NOT_INITIALIZED: return "EGL_NOT_INITIALIZED";
+        case EGL_BAD_ACCESS: return "EGL_BAD_ACCESS";
+        case EGL_BAD_ALLOC: return "EGL_BAD_ALLOC";
+        case EGL_BAD_ATTRIBUTE: return "EGL_BAD_ATTRIBUTE";
+        case EGL_BAD_CONFIG: return "EGL_BAD_CONFIG";
+        case EGL_BAD_CONTEXT: return "EGL_BAD_CONTEXT";
+        case EGL_BAD_CURRENT_SURFACE: return "EGL_BAD_CURRENT_SURFACE";
+        case EGL_BAD_DISPLAY: return "EGL_BAD_DISPLAY";
+        case EGL_BAD_MATCH: return "EGL_BAD_MATCH";
+        case EGL_BAD_NATIVE_WINDOW: return "EGL_BAD_NATIVE_WINDOW";
+        case EGL_BAD_PARAMETER: return "EGL_BAD_PARAMETER";
+        case EGL_BAD_SURFACE: return "EGL_BAD_SURFACE";
+        case EGL_CONTEXT_LOST: return "EGL_CONTEXT_LOST";
+        default: return "EGL error " + std::to_string(e);
+    }
+}
+
 // Defined below in this namespace; called from main.cpp once per frame.
-void XCom_SwapBuffers(Renderer& renderer);
+bool XCom_SwapBuffers(Renderer& renderer);
 
 bool Renderer::Init(void* window) {
     if (native) Shutdown();
+    if (!window) {
+        Logger::Inst().Log("egl", "Renderer::Init called with null window");
+        return false;
+    }
+    ANativeWindow_acquire(reinterpret_cast<ANativeWindow*>(window));
     static int epochCounter = 0;
     auto* rn = new RendererNative();
     native = rn;
+    rn->window = reinterpret_cast<ANativeWindow*>(window);
     rn->textureEpoch = ++epochCounter;
     rn->display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (rn->display == EGL_NO_DISPLAY) {
-        Logger::Inst().Log("egl", "eglGetDisplay failed");
+        Logger::Inst().Log("egl", "eglGetDisplay failed: " + EglError(eglGetError()));
         return false;
     }
     EGLint major = 0, minor = 0;
     if (!eglInitialize(rn->display, &major, &minor)) {
-        Logger::Inst().Log("egl", "eglInitialize failed");
+        Logger::Inst().Log("egl", "eglInitialize failed: " + EglError(eglGetError()));
         return false;
     }
+    Logger::Inst().Log("egl", "EGL " + std::to_string(major) + "." + std::to_string(minor) +
+                              " vendor=" + std::string(eglQueryString(rn->display, EGL_VENDOR) ?: "?"));
 
-    const EGLint configAttribs[] = {
-        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
-        EGL_DEPTH_SIZE, 24,
-        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-        EGL_NONE
+    const EGLint configAttempts[][16] = {
+        {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+         EGL_ALPHA_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE},
+        {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RED_SIZE, 5, EGL_GREEN_SIZE, 6, EGL_BLUE_SIZE, 5,
+         EGL_ALPHA_SIZE, 0, EGL_DEPTH_SIZE, 16, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE},
+        {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RED_SIZE, 5, EGL_GREEN_SIZE, 6, EGL_BLUE_SIZE, 5,
+         EGL_ALPHA_SIZE, 0, EGL_DEPTH_SIZE, 0, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE},
+        {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE},
     };
-    EGLConfig config = nullptr;
-    EGLint numConfigs = 0;
-    if (!eglChooseConfig(rn->display, configAttribs, &config, 1, &numConfigs) || numConfigs == 0) {
-        Logger::Inst().Log("egl", "eglChooseConfig failed");
-        return false;
-    }
+    const char* attemptNames[] = {"rgba8888/depth24", "rgb565/depth16", "rgb565/nodepth", "minimal"};
     const EGLint ctxAttribs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
-    rn->context = eglCreateContext(rn->display, config, EGL_NO_CONTEXT, ctxAttribs);
-    if (rn->context == EGL_NO_CONTEXT) {
-        Logger::Inst().Log("egl", "eglCreateContext failed");
-        return false;
+    EGLConfig config = nullptr;
+    bool surfaceOk = false;
+    for (size_t ai = 0; ai < 4 && !surfaceOk; ++ai) {
+        EGLint attribs[32];
+        int n = 0;
+        for (int k = 0; k < 16 && configAttempts[ai][k] != EGL_NONE; ++k) attribs[n++] = configAttempts[ai][k];
+        attribs[n++] = EGL_NONE;
+        EGLint numConfigs = 0;
+        if (!eglChooseConfig(rn->display, attribs, &config, 1, &numConfigs) || numConfigs == 0) {
+            Logger::Inst().Log("egl", std::string("eglChooseConfig failed (") + attemptNames[ai] +
+                                      "): " + EglError(eglGetError()));
+            continue;
+        }
+        rn->context = eglCreateContext(rn->display, config, EGL_NO_CONTEXT, ctxAttribs);
+        if (rn->context == EGL_NO_CONTEXT) {
+            Logger::Inst().Log("egl", std::string("eglCreateContext failed (") + attemptNames[ai] +
+                                      "): " + EglError(eglGetError()));
+            continue;
+        }
+        rn->surface = eglCreateWindowSurface(rn->display, config, reinterpret_cast<ANativeWindow*>(window), nullptr);
+        if (rn->surface == EGL_NO_SURFACE) {
+            Logger::Inst().Log("egl", std::string("eglCreateWindowSurface failed (") + attemptNames[ai] +
+                                      "): " + EglError(eglGetError()));
+            eglDestroyContext(rn->display, rn->context);
+            rn->context = EGL_NO_CONTEXT;
+            continue;
+        }
+        if (!eglMakeCurrent(rn->display, rn->surface, rn->surface, rn->context)) {
+            Logger::Inst().Log("egl", std::string("eglMakeCurrent failed (") + attemptNames[ai] +
+                                      "): " + EglError(eglGetError()));
+            eglDestroySurface(rn->display, rn->surface);
+            rn->surface = EGL_NO_SURFACE;
+            eglDestroyContext(rn->display, rn->context);
+            rn->context = EGL_NO_CONTEXT;
+            continue;
+        }
+        surfaceOk = true;
+        Logger::Inst().Log("egl", std::string("EGL ready with config ") + attemptNames[ai]);
     }
-    rn->surface = eglCreateWindowSurface(rn->display, config, reinterpret_cast<ANativeWindow*>(window), nullptr);
-    if (rn->surface == EGL_NO_SURFACE) {
-        Logger::Inst().Log("egl", "eglCreateWindowSurface failed");
-        return false;
-    }
-    if (!eglMakeCurrent(rn->display, rn->surface, rn->surface, rn->context)) {
-        Logger::Inst().Log("egl", "eglMakeCurrent failed");
+    if (!surfaceOk) {
+        Logger::Inst().Log("egl", "all EGL config attempts failed: " + EglError(eglGetError()));
         return false;
     }
     {
@@ -203,6 +275,11 @@ bool Renderer::Init(void* window) {
 
     rn->worldProgram = LinkProgram(kWorldVert, kWorldFrag);
     rn->hudProgram = LinkProgram(kHudVert, kHudFrag);
+    if (!rn->worldProgram || !rn->hudProgram) {
+        Logger::Inst().Log("shader", "shader program link failed; world=" +
+                                     std::to_string(rn->worldProgram) + " hud=" +
+                                     std::to_string(rn->hudProgram));
+    }
     glGenBuffers(1, &rn->vbo);
     glGenBuffers(1, &rn->texVbo);
     glGenBuffers(1, &rn->hudVbo);
@@ -218,11 +295,29 @@ bool Renderer::Init(void* window) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glDisable(GL_CULL_FACE); // FBSP winding varies; normals come from the poly data
+    // Instant clear frame: the first thing the user sees is dark blue,
+    // never black, even before any game data loads.
+    glEnable(GL_DEPTH_TEST);
+    glClearColor(0.08f, 0.12f, 0.22f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    EGLBoolean swapped = eglSwapBuffers(rn->display, rn->surface);
+    Logger::Inst().Log("egl", std::string("first clear frame swapped=") +
+                              (swapped ? "yes" : "no") + " " + EglError(eglGetError()));
     rn->fpsWindowStart = std::chrono::steady_clock::now();
     rn->fpsStarted = true;
     Logger::Inst().Log("egl", "renderer ready " + std::to_string(rn->width) + "x" + std::to_string(rn->height) +
                               " swapInterval=" + std::to_string(eglSwapInterval(rn->display, 0)));
-    return rn->worldProgram != 0 && rn->hudProgram != 0;
+    // The HUD program is enough for the status screen; the world program
+    // is only required for gameplay. Report ready when the status screen
+    // can be drawn, and keep playing (with a warning) if only the world
+    // program failed.
+    return rn->hudProgram != 0;
+}
+
+bool Renderer::IsReady() const {
+    auto* rn = static_cast<RendererNative*>(native);
+    return rn && rn->display != EGL_NO_DISPLAY && rn->surface != EGL_NO_SURFACE &&
+           rn->context != EGL_NO_CONTEXT && rn->hudProgram != 0;
 }
 
 void Renderer::Shutdown() {
@@ -247,6 +342,10 @@ void Renderer::Shutdown() {
         if (rn->surface != EGL_NO_SURFACE) eglDestroySurface(rn->display, rn->surface);
         if (rn->context != EGL_NO_CONTEXT) eglDestroyContext(rn->display, rn->context);
         eglTerminate(rn->display);
+    }
+    if (rn->window) {
+        ANativeWindow_release(rn->window);
+        rn->window = nullptr;
     }
     delete rn;
     native = nullptr;
@@ -298,10 +397,128 @@ void Renderer::RenderFrame(const Camera& cam) {
     (void)cam;
 }
 
+// Small 5x7 bitmap font for the status screen. Shapes only reach a few
+// characters of layout needs: letters, digits and punctuation.
+namespace {
+struct Glyph { const char* rows[7]; };
+const Glyph kGlyphs[] = {
+    // 0-9
+    {{" ### ", "#   #", "#  ##", "# # #", "##  #", "#   #", " ### "}},
+    {{"  #  ", " ##  ", "# #  ", "  #  ", "  #  ", "  #  ", " ### "}},
+    {{" ### ", "#   #", "    #", "   # ", "  #  ", " #   ", "#####"}},
+    {{" ### ", "#   #", "    #", "  ## ", "    #", "#   #", " ### "}},
+    {{"   # ", "  ## ", " # # ", "#####", "   # ", "   # ", "   # "}},
+    {{"#####", "#    ", "#### ", "    #", "    #", "#   #", " ### "}},
+    {{" ### ", "#    ", "#    ", "#### ", "#   #", "#   #", " ### "}},
+    {{"#####", "    #", "   # ", "  #  ", " #   ", "#    ", "#    "}},
+    {{" ### ", "#   #", "#   #", " ### ", "#   #", "#   #", " ### "}},
+    {{" ### ", "#   #", "#   #", " ####", "    #", "    #", " ### "}},
+    // A B C D E F G H I J K L M
+    {{" ### ", "#   #", "#   #", "#####", "#   #", "#   #", "#   #"}},
+    {{"#### ", "#   #", "#   #", "#### ", "#   #", "#   #", "#### "}},
+    {{" ### ", "#   #", "#    ", "#    ", "#    ", "#   #", " ### "}},
+    {{"#### ", "#   #", "#   #", "#   #", "#   #", "#   #", "#### "}},
+    {{"#####", "#    ", "#    ", "#### ", "#    ", "#    ", "#####"}},
+    {{"#####", "#    ", "#    ", "#### ", "#    ", "#    ", "#    "}},
+    {{" ### ", "#   #", "#    ", "#  ##", "#   #", "#   #", " ### "}},
+    {{"#   #", "#   #", "#   #", "#####", "#   #", "#   #", "#   #"}},
+    {{" ### ", "  #  ", "  #  ", "  #  ", "  #  ", "  #  ", " ### "}},
+    {{"#####", "    #", "    #", "    #", "    #", "#   #", " ### "}},
+    {{"#   #", "#   #", "#   #", "#   #", "#   #", "#  # ", " ##  "}},
+    {{"#    ", "#    ", "#    ", "#    ", "#    ", "#    ", "#####"}},
+    {{"#   #", "## ##", "# # #", "# # #", "#   #", "#   #", "#   #"}},
+    // N O P Q R S T U V W X Y Z
+    {{"#   #", "##  #", "# # #", "#  ##", "#   #", "#   #", "#   #"}},
+    {{" ### ", "#   #", "#   #", "#   #", "#   #", "#   #", " ### "}},
+    {{"#### ", "#   #", "#   #", "#### ", "#    ", "#    ", "#    "}},
+    {{" ### ", "#   #", "#   #", "#   #", "# # #", "#  # ", " ## #"}},
+    {{"#### ", "#   #", "#   #", "#### ", "# #  ", "#  # ", "#   #"}},
+    {{" ####", "#    ", "#    ", " ### ", "    #", "    #", "#### "}},
+    {{"#####", "  #  ", "  #  ", "  #  ", "  #  ", "  #  ", "  #  "}},
+    {{"#   #", "#   #", "#   #", "#   #", "#   #", "#   #", " ### "}},
+    {{"#   #", "#   #", "#   #", "#   #", "#   #", " # # ", "  #  "}},
+    {{"#   #", "#   #", "#   #", "# # #", "# # #", "## ##", "#   #"}},
+    {{"#   #", " # # ", "  #  ", "  #  ", "  #  ", " # # ", "#   #"}},
+    {{"#   #", " # # ", "  #  ", "  #  ", "  #  ", "  #  ", "  #  "}},
+    {{"#####", "    #", "   # ", "  #  ", " #   ", "#    ", "#####"}},
+};
+const Glyph* GlyphFor(char c) {
+    if (c >= '0' && c <= '9') return &kGlyphs[c - '0'];
+    if (c >= 'A' && c <= 'Z') return &kGlyphs[10 + (c - 'A')];
+    if (c >= 'a' && c <= 'z') return &kGlyphs[10 + (c - 'a')];
+    return nullptr;
+}
+void DrawText(GLuint vbo, float x, float yTop, float scale, const std::string& text,
+              float r, float g, float b, float a) {
+    float cw = 6.0f * scale;
+    float cx = x;
+    for (char c : text) {
+        if (c == ' ') { cx += cw; continue; }
+        const Glyph* gl = GlyphFor(c);
+        if (!gl) { cx += cw; continue; }
+        for (int row = 0; row < 7; ++row)
+            for (int col = 0; col < 5; ++col)
+                if (gl->rows[row][col] == '#')
+                    DrawQuad(vbo, cx + col * scale, yTop + row * scale,
+                             cx + (col + 1) * scale, yTop + (row + 1) * scale, r, g, b, a);
+        cx += cw;
+    }
+}
+}
+
+void Renderer::DrawStatusScreen(const std::string& title, const std::string& line, float progress) {
+    auto* rn = static_cast<RendererNative*>(native);
+    if (!rn || !rn->hudProgram) return;
+    int W = rn->width, H = rn->height;
+    if (W <= 0 || H <= 0) return;
+    glViewport(0, 0, W, H);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glClearColor(0.08f, 0.12f, 0.22f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glUseProgram(rn->hudProgram);
+    GLint hRes = glGetUniformLocation(rn->hudProgram, "uRes");
+    glUniform2f(hRes, (float)W, (float)H);
+    GLint aPos = glGetAttribLocation(rn->hudProgram, "aPos");
+    GLint aColor = glGetAttribLocation(rn->hudProgram, "aColor");
+    glBindBuffer(GL_ARRAY_BUFFER, rn->hudVbo);
+    glEnableVertexAttribArray((GLuint)aPos);
+    glEnableVertexAttribArray((GLuint)aColor);
+    glVertexAttribPointer((GLuint)aPos, 2, GL_FLOAT, GL_FALSE, sizeof(HudVert), reinterpret_cast<void*>(0));
+    glVertexAttribPointer((GLuint)aColor, 4, GL_FLOAT, GL_FALSE, sizeof(HudVert), reinterpret_cast<void*>(offsetof(HudVert, r)));
+    float panelW = std::min<float>((float)W * 0.86f, 980.0f);
+    float panelH = std::min<float>((float)H * 0.52f, 420.0f);
+    float px = ((float)W - panelW) * 0.5f;
+    float py = ((float)H - panelH) * 0.42f;
+    DrawQuad(rn->hudVbo, px, py, px + panelW, py + panelH, 0.05f, 0.08f, 0.16f, 0.96f);
+    DrawQuad(rn->hudVbo, px, py, px + panelW, py + 6, 0.35f, 0.65f, 1.0f, 1.0f);
+    DrawQuad(rn->hudVbo, px, py + panelH - 6, px + panelW, py + panelH, 0.35f, 0.65f, 1.0f, 1.0f);
+    float scale = std::max(2.0f, panelW / 320.0f);
+    float tx = px + 36.0f;
+    DrawText(rn->hudVbo, tx, py + 30.0f, scale, title, 1.0f, 1.0f, 1.0f, 1.0f);
+    DrawText(rn->hudVbo, tx, py + 30.0f + 9.0f * scale, scale * 0.72f, line, 0.75f, 0.88f, 1.0f, 0.95f);
+    float barX = px + 36.0f, barY = py + panelH - 64.0f;
+    float barW = panelW - 72.0f, barH = 20.0f;
+    DrawQuad(rn->hudVbo, barX, barY, barX + barW, barY + barH, 0.10f, 0.14f, 0.24f, 1.0f);
+    if (progress >= 0.0f) {
+        float f = std::clamp(progress, 0.0f, 1.0f);
+        if (f > 0.01f) DrawQuad(rn->hudVbo, barX + 2, barY + 2, barX + 2 + (barW - 4) * f, barY + barH - 2, 0.35f, 0.85f, 1.0f, 1.0f);
+    } else {
+        double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        float seg = barW * 0.22f;
+        float pos = std::fmod((float)t * barW * 0.45f, barW + seg) - seg;
+        float x0 = barX + std::max(2.0f, pos);
+        float x1 = barX + std::min(barW - 2.0f, pos + seg);
+        if (x1 > x0) DrawQuad(rn->hudVbo, x0, barY + 2, x1, barY + barH - 2, 0.35f, 0.85f, 1.0f, 1.0f);
+    }
+    glDisableVertexAttribArray((GLuint)aPos);
+    glDisableVertexAttribArray((GLuint)aColor);
+}
+
 // File-local present: swaps the EGL surface (interval 0 = uncapped).
-void XCom_SwapBuffers(Renderer& renderer) {
+bool XCom_SwapBuffers(Renderer& renderer) {
     auto* rn = static_cast<RendererNative*>(renderer.native);
-    if (!rn || rn->display == EGL_NO_DISPLAY) return;
+    if (!rn || rn->display == EGL_NO_DISPLAY) return false;
     auto now = std::chrono::steady_clock::now();
     if (rn->fpsStarted) {
         double elapsed = std::chrono::duration<double>(now - rn->fpsWindowStart).count();
@@ -312,7 +529,17 @@ void XCom_SwapBuffers(Renderer& renderer) {
             rn->fpsWindowStart = now;
         }
     }
-    eglSwapBuffers(rn->display, rn->surface);
+    EGLBoolean ok = eglSwapBuffers(rn->display, rn->surface);
+    if (!ok) {
+        int e = eglGetError();
+        static std::atomic<int> logged{0};
+        int n = logged.fetch_add(1);
+        if (n < 20 || e == EGL_CONTEXT_LOST) {
+            Logger::Inst().Log("egl", "eglSwapBuffers failed: " + EglError(e));
+        }
+        return false;
+    }
+    return true;
 }
 
 // =============================================================== File utils
@@ -351,15 +578,26 @@ constexpr int kWeaponCount = 5;
 } // namespace
 
 // =============================================================== Game
+void Game::ReportProgress(const std::string& msg) {
+    Logger::Inst().Log("main", msg);
+    if (progressCb_) {
+        try { progressCb_(msg); } catch (...) {}
+    }
+}
+
 bool Game::Init(const std::string& assetRoot) {
+    failed_.clear();
     assetRoot_ = assetRoot;
+    ReportProgress("Searching for X-COM Enforcer files");
     Logger::Inst().Log("game", "Init assetRoot=" + assetRoot_);
     IndexTextures();
 
     std::vector<std::string> mapsDir;
     std::string mapsPath = JoinPath(assetRoot_, "Maps");
+    ReportProgress("Looking in Maps folder");
     if (!ListDir(mapsPath, mapsDir)) {
         failed_ = "Maps folder not found at " + mapsPath;
+        ReportProgress("No game files found");
         Logger::Inst().Log("game", failed_);
         return false;
     }
@@ -370,6 +608,7 @@ bool Game::Init(const std::string& assetRoot) {
     std::sort(mapFiles_.begin(), mapFiles_.end());
     if (mapFiles_.empty()) {
         failed_ = "No .xcm maps found in Maps folder";
+        ReportProgress("No game files found");
         Logger::Inst().Log("game", failed_);
         return false;
     }
@@ -395,10 +634,13 @@ bool Game::Init(const std::string& assetRoot) {
             if (want.empty() && low.find("map01") != std::string::npos) { mapIndex_ = static_cast<int>(i); break; }
         }
     }
+    ReportProgress("Loading map " + mapFiles_[static_cast<size_t>(mapIndex_)]);
     if (!LoadMap(mapFiles_[static_cast<size_t>(mapIndex_)])) {
         failed_ = "Failed to load first map";
+        ReportProgress("Map load failed");
         return false;
     }
+    ReportProgress("Starting audio");
     if (!audio_.Init()) {
         Logger::Inst().Log("game", "audio init failed (continuing silent)");
     }
@@ -571,16 +813,22 @@ TextureImage Game::LoadTextureByImport(int32_t objIdx) {
 }
 
 bool Game::LoadMap(const std::string& path) {
+    ReportProgress("Parsing map file");
     mapPackage_ = std::make_unique<Package>();
     if (!mapPackage_->Load(path)) return false;
     importGroupKeys_.clear();
+    ReportProgress("Building world geometry");
     BuildGeometry();
+    ReportProgress("Decoding textures");
     // Decode the CPU-side texture for every geometry batch (GL upload
     // happens later in Render on the render thread).
     batchTextures_.assign(geometry_.batches.size(), TextureImage());
     {
         int okTex = 0;
         for (size_t bi = 0; bi < geometry_.batches.size(); ++bi) {
+            if (bi % 8 == 0 && !geometry_.batches.empty())
+                ReportProgress("Decoding textures " + std::to_string(bi) + "/" +
+                               std::to_string(geometry_.batches.size()));
             batchTextures_[bi] = LoadTextureByImport(geometry_.batches[bi].texObjIdx);
             if (batchTextures_[bi].valid) ++okTex;
         }

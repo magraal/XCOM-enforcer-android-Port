@@ -276,7 +276,8 @@ struct Camera {
 
 // --------------------------------------------------------------- Renderer
 // Presents one rendered frame (defined in game.cpp, called from main.cpp).
-void XCom_SwapBuffers(struct Renderer& renderer);
+// Returns false (and logs the EGL error) when the swap failed.
+bool XCom_SwapBuffers(struct Renderer& renderer);
 
 struct Renderer {
     // EGL/GLES state kept opaque here; implemented in game.cpp.
@@ -285,6 +286,12 @@ struct Renderer {
     void Shutdown();
     void Resize(int w, int h);
     void RenderFrame(const Camera& cam);
+    // Draw the startup status screen (dark-blue background, panel, text,
+    // progress bar) using the HUD program. progress in [0,1]; a negative
+    // value means "indeterminate" and animates a moving bar. Safe to call
+    // whenever the HUD program exists.
+    void DrawStatusScreen(const std::string& title, const std::string& line, float progress);
+    bool IsReady() const;
     double Fps() const;
     int Width() const;
     int Height() const;
@@ -441,6 +448,10 @@ struct MapGeometry {
 class Game {
 public:
     bool Init(const std::string& assetRoot);
+    // Optional progress callback, invoked on the loading thread with a
+    // short human-readable status line (for the startup status screen).
+    void SetProgressCallback(std::function<void(const std::string&)> cb) { progressCb_ = std::move(cb); }
+    void ReportProgress(const std::string& msg);
     void Shutdown();
     void Update(float dt, const InputState& input);
     void Render(Renderer& renderer);
@@ -481,6 +492,7 @@ public:
 private:
     std::string assetRoot_;
     std::string failed_;
+    std::function<void(const std::string&)> progressCb_;
     std::vector<std::string> mapFiles_;
     int mapIndex_ = 0;
     std::unique_ptr<Package> mapPackage_;

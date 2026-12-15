@@ -1,8 +1,10 @@
 #include "engine.h"
+#include <android/log.h>
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
 #include <cinttypes>
+#include <unistd.h>
 
 namespace xcom {
 
@@ -14,10 +16,15 @@ Logger& Logger::Inst() {
 void Logger::Init(const std::string& path) {
     std::lock_guard<std::mutex> lock(mutex_);
     path_ = path;
+    __android_log_print(ANDROID_LOG_INFO, "XCOM_PORT", "crash_log opened for %s", path_.c_str());
     FILE* f = std::fopen(path_.c_str(), "a");
     if (f) {
         std::fprintf(f, "[log-init] crash_log opened for %s\n", path_.c_str());
+        std::fflush(f);
+        ::fsync(::fileno(f));
         std::fclose(f);
+    } else {
+        __android_log_print(ANDROID_LOG_ERROR, "XCOM_PORT", "cannot open crash_log %s", path_.c_str());
     }
 }
 
@@ -36,9 +43,23 @@ void Logger::Log(const char* tag, const std::string& msg) {
     line += "\n";
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        // logcat first under tag XCOM_PORT, so a failure is visible even
+        // when the file cannot be opened. Errors get ERROR priority.
+        const char* t = tag ? tag : "xcom";
+        int prio = ANDROID_LOG_INFO;
+        if (std::strcmp(t, "egl") == 0 || std::strcmp(t, "shader") == 0 ||
+            std::strcmp(t, "crash") == 0 || std::strcmp(t, "main") == 0) {
+            // main stays INFO unless the message reports a failure.
+            if (std::strcmp(t, "main") != 0 ||
+                msg.find("fail") != std::string::npos ||
+                msg.find("error") != std::string::npos) prio = ANDROID_LOG_ERROR;
+        }
+        __android_log_print(prio, "XCOM_PORT", "[%s] %s", t, msg.c_str());
         if (!path_.empty()) {
             if (FILE* f = std::fopen(path_.c_str(), "a")) {
                 std::fputs(line.c_str(), f);
+                std::fflush(f);              // visible at once
+                ::fsync(::fileno(f));        // survive a hard kill
                 std::fclose(f);
             }
         }
