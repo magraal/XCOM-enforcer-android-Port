@@ -1,0 +1,1894 @@
+#include "engine.h"
+
+#include <EGL/egl.h>
+#include <GLES2/gl2.h>
+#include <android/log.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/system_properties.h>
+
+namespace xcom {
+
+// =============================================================== Renderer
+struct RendererNative {
+    EGLDisplay display = EGL_NO_DISPLAY;
+    EGLSurface surface = EGL_NO_SURFACE;
+    EGLContext context = EGL_NO_CONTEXT;
+    GLuint worldProgram = 0;
+    GLuint hudProgram = 0;
+    GLuint vbo = 0;
+    GLuint texVbo = 0;
+    GLuint hudVbo = 0;
+    GLuint quadVbo = 0;
+    GLuint texture = 0; // 1x1 white fallback texture
+    int width = 0;
+    int height = 0;
+    double fps = 0;
+    // Uploaded world textures for the current EGL context, keyed by
+    // texture import index, and the context generation they belong to.
+    std::map<int32_t, GLuint> textures;
+    int textureEpoch = 0;
+    // FPS EMA
+    double frameAccum = 0;
+    int64_t frameCount = 0;
+    std::chrono::steady_clock::time_point fpsWindowStart;
+    bool fpsStarted = false;
+};
+
+static const char* kWorldVert =
+    "attribute vec3 aPos;\n"
+    "attribute vec2 aUV;\n"
+    "attribute vec3 aNormal;\n"
+    "uniform mat4 uMVP;\n"
+    "uniform mat4 uModel;\n"
+    "varying vec2 vUV;\n"
+    "varying vec3 vNormalW;\n"
+    "void main(){\n"
+    " vUV=aUV;\n"
+    " vec4 wp=uModel*vec4(aPos,1.0);\n"
+    " vNormalW=normalize((uModel*vec4(aNormal,0.0)).xyz);\n"
+    " gl_Position=uMVP*wp;\n"
+    "}\n";
+
+static const char* kWorldFrag =
+    "precision mediump float;\n"
+    "precision highp float;\n"
+    "varying vec2 vUV;\n"
+    "varying vec3 vNormalW;\n"
+    "uniform sampler2D uTex;\n"
+    "uniform vec4 uTint;\n"
+    "uniform vec3 uLightDir;\n"
+    "uniform vec2 uUVScale;\n"
+    "uniform float uUseTex;\n"
+    "void main(){\n"
+    " vec4 t=texture2D(uTex,vUV*uUVScale);\n"
+    " vec4 c=mix(uTint,t*uTint,uUseTex);\n"
+    " vec3 L=normalize(uLightDir);\n"
+    " vec3 N=normalize(vNormalW);\n"
+    " float diff=max(dot(N,L),0.0)*0.75+0.35;\n"
+    " c.rgb*=diff;\n"
+    " gl_FragColor=c;\n"
+    "}\n";
+
+static const char* kHudVert =
+    "attribute vec2 aPos;\n"
+    "attribute vec4 aColor;\n"
+    "uniform vec2 uRes;\n"
+    "varying vec4 vColor;\n"
+    "void main(){\n"
+    " vColor=aColor;\n"
+    " vec2 clip=aPos/uRes*2.0-1.0;\n"
+    " gl_Position=vec4(clip.x,-clip.y,0.0,1.0);\n"
+    "}\n";
+
+static const char* kHudFrag =
+    "precision mediump float;\n"
+    "varying vec4 vColor;\n"
+    "void main(){ gl_FragColor=vColor; }\n";
+
+static GLuint CompileShader(GLenum type, const char* src) {
+    GLuint sh = glCreateShader(type);
+    glShaderSource(sh, 1, &src, nullptr);
+    glCompileShader(sh);
+    GLint ok = 0;
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char buf[1024] = {0};
+        glGetShaderInfoLog(sh, sizeof(buf), nullptr, buf);
+        Logger::Inst().Log("shader", buf);
+        glDeleteShader(sh);
+        return 0;
+    }
+    return sh;
+}
+
+static GLuint LinkProgram(const char* vsSrc, const char* fsSrc) {
+    GLuint vs = CompileShader(GL_VERTEX_SHADER, vsSrc);
+    GLuint fs = CompileShader(GL_FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) return 0;
+    GLuint p = glCreateProgram();
+    glAttachShader(p, vs);
+    glAttachShader(p, fs);
+    glLinkProgram(p);
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    if (!ok) {
+        char buf[1024] = {0};
+        glGetProgramInfoLog(p, sizeof(buf), nullptr, buf);
+        Logger::Inst().Log("shader", buf);
+        glDeleteProgram(p);
+        return 0;
+    }
+    return p;
+}
+
+// Defined below in this namespace; called from main.cpp once per frame.
+void XCom_SwapBuffers(Renderer& renderer);
+
+bool Renderer::Init(void* window) {
+    if (native) Shutdown();
+    static int epochCounter = 0;
+    auto* rn = new RendererNative();
+    native = rn;
+    rn->textureEpoch = ++epochCounter;
+    rn->display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (rn->display == EGL_NO_DISPLAY) {
+        Logger::Inst().Log("egl", "eglGetDisplay failed");
+        return false;
+    }
+    EGLint major = 0, minor = 0;
+    if (!eglInitialize(rn->display, &major, &minor)) {
+        Logger::Inst().Log("egl", "eglInitialize failed");
+        return false;
+    }
+
+    const EGLint configAttribs[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+        EGL_DEPTH_SIZE, 24,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+        EGL_NONE
+    };
+    EGLConfig config = nullptr;
+    EGLint numConfigs = 0;
+    if (!eglChooseConfig(rn->display, configAttribs, &config, 1, &numConfigs) || numConfigs == 0) {
+        Logger::Inst().Log("egl", "eglChooseConfig failed");
+        return false;
+    }
+    const EGLint ctxAttribs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    rn->context = eglCreateContext(rn->display, config, EGL_NO_CONTEXT, ctxAttribs);
+    if (rn->context == EGL_NO_CONTEXT) {
+        Logger::Inst().Log("egl", "eglCreateContext failed");
+        return false;
+    }
+    rn->surface = eglCreateWindowSurface(rn->display, config, reinterpret_cast<ANativeWindow*>(window), nullptr);
+    if (rn->surface == EGL_NO_SURFACE) {
+        Logger::Inst().Log("egl", "eglCreateWindowSurface failed");
+        return false;
+    }
+    if (!eglMakeCurrent(rn->display, rn->surface, rn->surface, rn->context)) {
+        Logger::Inst().Log("egl", "eglMakeCurrent failed");
+        return false;
+    }
+    {
+        EGLint dsize = -1, samples = -1, rsize = -1;
+        eglGetConfigAttrib(rn->display, config, EGL_DEPTH_SIZE, &dsize);
+        eglGetConfigAttrib(rn->display, config, EGL_SAMPLES, &samples);
+        eglGetConfigAttrib(rn->display, config, EGL_RED_SIZE, &rsize);
+        GLint gldepth = -1;
+        glGetIntegerv(GL_DEPTH_BITS, &gldepth);
+        Logger::Inst().Log("egl", "config depth=" + std::to_string(dsize) + " samples=" + std::to_string(samples) +
+                                  " red=" + std::to_string(rsize) + " glDepthBits=" + std::to_string(gldepth));
+    }
+    // Uncapped FPS: swap interval 0, applied after the context is current.
+    eglSwapInterval(rn->display, 0);
+    // Device diagnostics (Adreno/Mali/PowerVR etc.)
+    const GLubyte* vendor = glGetString(GL_VENDOR);
+    const GLubyte* renderer = glGetString(GL_RENDERER);
+    const GLubyte* version = glGetString(GL_VERSION);
+    std::string diag = "GPU vendor=";
+    diag += vendor ? reinterpret_cast<const char*>(vendor) : "?";
+    diag += " renderer=";
+    diag += renderer ? reinterpret_cast<const char*>(renderer) : "?";
+    diag += " version=";
+    diag += version ? reinterpret_cast<const char*>(version) : "?";
+    Logger::Inst().Log("gpu", diag);
+
+    rn->worldProgram = LinkProgram(kWorldVert, kWorldFrag);
+    rn->hudProgram = LinkProgram(kHudVert, kHudFrag);
+    glGenBuffers(1, &rn->vbo);
+    glGenBuffers(1, &rn->texVbo);
+    glGenBuffers(1, &rn->hudVbo);
+    glGenBuffers(1, &rn->quadVbo);
+    glGenTextures(1, &rn->texture);
+    glBindTexture(GL_TEXTURE_2D, rn->texture);
+    {
+        const uint8_t white[4] = {255, 255, 255, 255};
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+    }
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glDisable(GL_CULL_FACE); // FBSP winding varies; normals come from the poly data
+    rn->fpsWindowStart = std::chrono::steady_clock::now();
+    rn->fpsStarted = true;
+    Logger::Inst().Log("egl", "renderer ready " + std::to_string(rn->width) + "x" + std::to_string(rn->height) +
+                              " swapInterval=" + std::to_string(eglSwapInterval(rn->display, 0)));
+    return rn->worldProgram != 0 && rn->hudProgram != 0;
+}
+
+void Renderer::Shutdown() {
+    auto* rn = static_cast<RendererNative*>(native);
+    if (!rn) return;
+    if (rn->display != EGL_NO_DISPLAY && rn->context != EGL_NO_CONTEXT) {
+        eglMakeCurrent(rn->display, rn->surface, rn->surface, rn->context);
+        for (auto& kv : rn->textures) {
+            if (kv.second) glDeleteTextures(1, &kv.second);
+        }
+        rn->textures.clear();
+        if (rn->texture) glDeleteTextures(1, &rn->texture);
+        if (rn->vbo) glDeleteBuffers(1, &rn->vbo);
+        if (rn->texVbo) glDeleteBuffers(1, &rn->texVbo);
+        if (rn->hudVbo) glDeleteBuffers(1, &rn->hudVbo);
+        if (rn->quadVbo) glDeleteBuffers(1, &rn->quadVbo);
+        if (rn->worldProgram) glDeleteProgram(rn->worldProgram);
+        if (rn->hudProgram) glDeleteProgram(rn->hudProgram);
+        eglMakeCurrent(rn->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    }
+    if (rn->display != EGL_NO_DISPLAY) {
+        if (rn->surface != EGL_NO_SURFACE) eglDestroySurface(rn->display, rn->surface);
+        if (rn->context != EGL_NO_CONTEXT) eglDestroyContext(rn->display, rn->context);
+        eglTerminate(rn->display);
+    }
+    delete rn;
+    native = nullptr;
+}
+
+void Renderer::Resize(int w, int h) {
+    auto* rn = static_cast<RendererNative*>(native);
+    if (!rn) return;
+    rn->width = w;
+    rn->height = h;
+}
+
+double Renderer::Fps() const {
+    auto* rn = static_cast<RendererNative*>(native);
+    return rn ? rn->fps : 0.0;
+}
+
+int Renderer::Width() const {
+    auto* rn = static_cast<RendererNative*>(native);
+    return rn ? rn->width : 0;
+}
+
+int Renderer::Height() const {
+    auto* rn = static_cast<RendererNative*>(native);
+    return rn ? rn->height : 0;
+}
+
+// Upload geometry and render one frame. Drawn in game.cpp Game::Render via a
+// file-local helper so geometry upload stays cached.
+namespace {
+struct HudVert { float x, y, r, g, b, a; };
+void DrawQuad(GLuint vbo, float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
+    HudVert verts[6] = {
+        {x0, y0, r, g, b, a}, {x1, y0, r, g, b, a}, {x0, y1, r, g, b, a},
+        {x1, y0, r, g, b, a}, {x1, y1, r, g, b, a}, {x0, y1, r, g, b, a},
+    };
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_DYNAMIC_DRAW);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+}
+struct WorldVert {
+    float x, y, z, u, v, nx, ny, nz;
+};
+} // namespace
+
+void Renderer::RenderFrame(const Camera& cam) {
+    // Kept for API completeness; the live loop draws via Game::Render and
+    // presents with XCom_SwapBuffers (one swap per frame).
+    (void)cam;
+}
+
+// File-local present: swaps the EGL surface (interval 0 = uncapped).
+void XCom_SwapBuffers(Renderer& renderer) {
+    auto* rn = static_cast<RendererNative*>(renderer.native);
+    if (!rn || rn->display == EGL_NO_DISPLAY) return;
+    auto now = std::chrono::steady_clock::now();
+    if (rn->fpsStarted) {
+        double elapsed = std::chrono::duration<double>(now - rn->fpsWindowStart).count();
+        rn->frameCount++;
+        if (elapsed >= 0.5) {
+            rn->fps = rn->frameCount / elapsed;
+            rn->frameCount = 0;
+            rn->fpsWindowStart = now;
+        }
+    }
+    eglSwapBuffers(rn->display, rn->surface);
+}
+
+// =============================================================== File utils
+namespace {
+bool ListDir(const std::string& path, std::vector<std::string>& out) {
+    DIR* d = opendir(path.c_str());
+    if (!d) return false;
+    while (auto* e = readdir(d)) {
+        if (e->d_name[0] == '.') continue;
+        out.emplace_back(e->d_name);
+    }
+    closedir(d);
+    return true;
+}
+std::string LowerAscii(std::string s) {
+    for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return s;
+}
+std::string JoinPath(const std::string& a, const std::string& b) {
+    if (a.empty()) return b;
+    if (a.back() == '/') return a + b;
+    return a + "/" + b;
+}
+bool EndsWith(const std::string& s, const std::string& suf) {
+    return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+}
+struct WeaponDef { const char* name; float damage; float rate; float speed; const char* desc; };
+const WeaponDef kWeapons[] = {
+    {"Plasma Gun", 12.0f, 0.14f, 2200.0f, "Plasma Gun"},
+    {"Laser Rifle", 20.0f, 0.22f, 3000.0f, "Laser Rifle"},
+    {"Minigun", 6.0f, 0.05f, 2400.0f, "Minigun"},
+    {"Rocket Launcher", 80.0f, 0.8f, 1200.0f, "Rocket Launcher"},
+    {"Ion Cannon", 45.0f, 0.35f, 2600.0f, "Ion Cannon"},
+};
+constexpr int kWeaponCount = 5;
+} // namespace
+
+// =============================================================== Game
+bool Game::Init(const std::string& assetRoot) {
+    assetRoot_ = assetRoot;
+    Logger::Inst().Log("game", "Init assetRoot=" + assetRoot_);
+    IndexTextures();
+
+    std::vector<std::string> mapsDir;
+    std::string mapsPath = JoinPath(assetRoot_, "Maps");
+    if (!ListDir(mapsPath, mapsDir)) {
+        failed_ = "Maps folder not found at " + mapsPath;
+        Logger::Inst().Log("game", failed_);
+        return false;
+    }
+    for (auto& n : mapsDir) {
+        std::string low = LowerAscii(n);
+        if (EndsWith(low, ".xcm") || EndsWith(low, ".unr")) mapFiles_.push_back(JoinPath(mapsPath, n));
+    }
+    std::sort(mapFiles_.begin(), mapFiles_.end());
+    if (mapFiles_.empty()) {
+        failed_ = "No .xcm maps found in Maps folder";
+        Logger::Inst().Log("game", failed_);
+        return false;
+    }
+    // Prefer the map named by XCOM_MAP env/property override if present
+    // (adb shell setprop debug.xcom.map Map03), else Map01.
+    mapIndex_ = 0;
+    {
+        std::string want;
+        const char* envMap = std::getenv("XCOM_MAP");
+        if (envMap && *envMap) want = LowerAscii(envMap);
+        if (want.empty()) {
+            char propBuf[PROP_VALUE_MAX] = {0};
+            if (__system_property_get("debug.xcom.map", propBuf) > 0 && propBuf[0])
+                want = LowerAscii(propBuf);
+        }
+        for (size_t i = 0; i < mapFiles_.size(); ++i) {
+            std::string low = LowerAscii(mapFiles_[i]);
+            if (!want.empty() && low.find(want) != std::string::npos) {
+                mapIndex_ = static_cast<int>(i);
+                Logger::Inst().Log("game", "map override via XCOM_MAP: " + mapFiles_[i]);
+                break;
+            }
+            if (want.empty() && low.find("map01") != std::string::npos) { mapIndex_ = static_cast<int>(i); break; }
+        }
+    }
+    if (!LoadMap(mapFiles_[static_cast<size_t>(mapIndex_)])) {
+        failed_ = "Failed to load first map";
+        return false;
+    }
+    if (!audio_.Init()) {
+        Logger::Inst().Log("game", "audio init failed (continuing silent)");
+    }
+    return true;
+}
+
+void Game::Shutdown() {
+    audio_.Shutdown();
+    mapPackage_.reset();
+    texPackages_.clear();
+    batchTextures_.clear();
+    textureCache_.clear();
+    geometry_ = MapGeometry();
+}
+
+void Game::IndexTextures() {
+    // Texture packages (.utx) live in the Textures folder. Code packages
+    // (.u) live in the System folder and hold some Texture exports too:
+    // Editor.u has BkgndHi, UWindow.u has BlackTexture, XInventory.u has
+    // Continue_Power. Index both folders so those textures load.
+    const char* subdirs[] = {"Textures", "System"};
+    for (const char* sub : subdirs) {
+        std::string dir = JoinPath(assetRoot_, sub);
+        std::vector<std::string> files;
+        if (!ListDir(dir, files)) continue;
+        for (auto& n : files) {
+            std::string low = LowerAscii(n);
+            if (EndsWith(low, ".utx") || EndsWith(low, ".u")) {
+                std::string key;
+                size_t dot = low.find_last_of('.');
+                if (dot != std::string::npos) key = low.substr(0, dot);
+                if (!key.empty() && textureFileIndex_.find(key) == textureFileIndex_.end())
+                    textureFileIndex_[key] = JoinPath(dir, n);
+            }
+        }
+    }
+    Logger::Inst().Log("game", "indexed " + std::to_string(textureFileIndex_.size()) + " texture packages");
+}
+
+TextureImage Game::LoadTextureByImport(int32_t objIdx) {
+    auto it = textureCache_.find(objIdx);
+    if (it != textureCache_.end()) return it->second;
+    TextureImage img;
+    if (objIdx == 0) {
+        // A texture index of 0 means "no texture" (UE1 None). Bonus05 has
+        // 6 polys with index 0: they form one batch that must not vanish.
+        // Return a valid 1x1 mid-gray image so the batch draws gray.
+        img.width = 1;
+        img.height = 1;
+        img.rgba = {128, 128, 128, 255};
+        img.valid = true;
+        textureCache_[objIdx] = img;
+        return img;
+    }
+    if (mapPackage_ && objIdx < 0 && -objIdx <= mapPackage_->ImportCount()) {
+        const ImportEntry& imp = mapPackage_->Import(objIdx);
+        std::string objName = mapPackage_->Name(imp.objectNameIdx);
+        // Outer chain, nearest first. Example Map36: DMG-metallab02 sits
+        // in group LabPal (-1) inside package LabFull (-2). Example
+        // Bonus05: Continue_Power sits in group Icons (-21) inside
+        // package XInventory (-9), whose file is System/XInventory.u.
+        // The old code kept only the outermost name, which is wrong for
+        // the second case. Keep every outer name: the real file can be
+        // any step of the chain, and the nearest step wins.
+        std::vector<std::string> chainKeys;
+        {
+            int32_t cur = imp.packageObjectIndex;
+            int guard = 0;
+            while (cur < 0 && -cur <= mapPackage_->ImportCount() && guard++ < 8) {
+                const ImportEntry& outer = mapPackage_->Import(cur);
+                chainKeys.push_back(LowerAscii(mapPackage_->Name(outer.objectNameIdx)));
+                cur = outer.packageObjectIndex;
+            }
+            if (chainKeys.empty())
+                chainKeys.push_back(LowerAscii(mapPackage_->Name(imp.classPackageNameIdx)));
+        }
+        // Remember every group this map names, in first-seen order. The
+        // last-resort scan below only opens these files, never all 42.
+        for (const std::string& k : chainKeys) {
+            if (std::find(importGroupKeys_.begin(), importGroupKeys_.end(), k) ==
+                importGroupKeys_.end())
+                importGroupKeys_.push_back(k);
+        }
+        std::string rootPkg = chainKeys.back();
+        // Map36 asks LabFull for DMG-metallab02 under group LabPal.
+        // LabFull holds metallab02 (no DMG- prefix) and has no
+        // DMG-metallab02 record at all, so retry without the prefix.
+        // This is a name fix, tried only inside the chain packages and
+        // the named-group scan below, never in a random package.
+        std::string tryName = objName;
+        if (objName.size() > 4 && objName.compare(0, 4, "DMG-") == 0)
+            tryName = objName.substr(4);
+        auto isTexClass = [](const std::string& cls) {
+            return cls == "Texture" || cls == "WetTexture" || cls == "FireTexture" ||
+                   cls == "WaterTexture" || cls == "IceTexture";
+        };
+        // Try one name in one package. Several Fractals exports share
+        // one name: a Palette and a FireTexture/WetTexture both called
+        // "smallflame01". FindObjectByName returns the FIRST match,
+        // which is the Palette here and can never decode, so after a
+        // failure also try every later same-name texture-class export.
+        auto tryNameIn = [&](Package& pkg, const std::string& name) -> bool {
+            int32_t found = 0;
+            if (!pkg.FindObjectByName(name, found) || found <= 0) return false;
+            DecodeTextureFromPackage(pkg, found, img);
+            if (img.valid) return true;
+            for (int32_t ci = 1; ci <= pkg.ExportCount(); ++ci) {
+                if (ci == found || pkg.ObjectName(ci) != name) continue;
+                if (!isTexClass(pkg.ObjectClass(ci))) continue;
+                DecodeTextureFromPackage(pkg, ci, img);
+                if (img.valid) return true;
+            }
+            return false;
+        };
+        // Cached load for chain packages (the normal path, few files).
+        auto loadCached = [&](const std::string& key) -> Package* {
+            auto pit = texPackages_.find(key);
+            if (pit != texPackages_.end()) return pit->second.get();
+            auto fit = textureFileIndex_.find(key);
+            if (fit == textureFileIndex_.end()) return nullptr;
+            auto np = std::make_unique<Package>();
+            if (!np->Load(fit->second)) return nullptr;
+            Package* raw = np.get();
+            texPackages_[key] = std::move(np);
+            return raw;
+        };
+        // 1) The import's own chain, nearest outer first, exact name
+        //    then DMG-stripped name. This covers Editor.BkgndHi,
+        //    UWindow.BlackTexture, XInventory.Continue_Power (chain:
+        //    icons -> xinventory; icons.u does not exist, the next
+        //    step hits) and LabFull.DMG-metallab02 (stripped retry).
+        for (const std::string& key : chainKeys) {
+            Package* pkg = loadCached(key);
+            if (!pkg) continue;
+            if (tryNameIn(*pkg, objName)) break;
+            if (tryName != objName && tryNameIn(*pkg, tryName)) break;
+        }
+        // 2) Last resort: the name in other groups/packages that THIS
+        //    map's own import list names (importGroupKeys_). The old
+        //    code scanned all 42 indexed files in alphabetical order
+        //    and kept them all in memory (123 MB); 88 texture names
+        //    exist in more than one package, so an alphabetical first
+        //    hit can be the wrong picture. These files are opened
+        //    transiently and freed at once; only a real hit is cached.
+        if (!img.valid) {
+            for (const std::string& key : importGroupKeys_) {
+                if (std::find(chainKeys.begin(), chainKeys.end(), key) != chainKeys.end())
+                    continue;
+                auto fit = textureFileIndex_.find(key);
+                if (fit == textureFileIndex_.end()) continue;
+                auto np = std::make_unique<Package>();
+                if (!np->Load(fit->second)) continue;
+                bool hit = tryNameIn(*np, objName) ||
+                           (tryName != objName && tryNameIn(*np, tryName));
+                if (hit) {
+                    Package* raw = np.get();
+                    texPackages_[key] = std::move(np);
+                    (void)raw;
+                    break;
+                }
+            }
+        }
+        if (!img.valid) {
+            Logger::Inst().Log("texture", "decode failed for " + rootPkg + "." + objName + " (idx " +
+                                          std::to_string(objIdx) + ")");
+        }
+    }
+    textureCache_[objIdx] = img;
+    return img;
+}
+
+bool Game::LoadMap(const std::string& path) {
+    mapPackage_ = std::make_unique<Package>();
+    if (!mapPackage_->Load(path)) return false;
+    importGroupKeys_.clear();
+    BuildGeometry();
+    // Decode the CPU-side texture for every geometry batch (GL upload
+    // happens later in Render on the render thread).
+    batchTextures_.assign(geometry_.batches.size(), TextureImage());
+    {
+        int okTex = 0;
+        for (size_t bi = 0; bi < geometry_.batches.size(); ++bi) {
+            batchTextures_[bi] = LoadTextureByImport(geometry_.batches[bi].texObjIdx);
+            if (batchTextures_[bi].valid) ++okTex;
+        }
+        Logger::Inst().Log("game", "batch textures decoded=" + std::to_string(okTex) + "/" +
+                     std::to_string(geometry_.batches.size()));
+    }
+    auto actors = mapPackage_->ExtractActors();
+    Logger::Inst().Log("game", "actors=" + std::to_string(actors.size()));
+    pathNodes_.clear();
+    spawnPoints_.clear();
+    Vec3 playerStart{0, 0, 256};
+    bool haveStart = false;
+    for (auto& a : actors) {
+        if (a.className == "PathNode") pathNodes_.push_back(a.location);
+        else if (a.className == "PlayerStart" && !haveStart) { playerStart = a.location; haveStart = true; }
+        else if (a.className == "AlienGenerator") spawnPoints_.push_back(a.location);
+        else if (a.className == "ItemSpawner") {
+            Pickup p; p.pos = a.location + Vec3{0, 0, 32}; p.type = 2; p.amount = 25; p.alive = true;
+            pickups_.push_back(p);
+        }
+    }
+    if (!haveStart && !pathNodes_.empty()) playerStart = pathNodes_[0];
+    // Ground the spawn: most .xcm maps keep the CSG result only inside the
+    // big Model export (not yet decoded), so the trace may find no floor.
+    // Fall back to the highest triangle within 512 units in XY (and at most
+    // 1200 below the start); log which case happened per map.
+    {
+        float gz = 0;
+        Vec3 probe{playerStart.x, playerStart.y, playerStart.z + 20.0f};
+        if (TraceGround(probe, gz)) {
+            Logger::Inst().Log("game", "spawn grounded on floor z=" + std::to_string(gz) +
+                             " startZ=" + std::to_string(playerStart.z));
+        } else {
+            float bestZ = -1e18f;
+            bool foundNear = false;
+            const auto& verts = geometry_.verts;
+            const auto& idx = geometry_.indices;
+            for (size_t t = 0; t + 2 < idx.size(); t += 3) {
+                const auto& a = verts[idx[t]];
+                const auto& b = verts[idx[t + 1]];
+                const auto& c = verts[idx[t + 2]];
+                float denom = (b.y - c.y) * (a.x - c.x) + (c.x - b.x) * (a.y - c.y);
+                if (std::abs(denom) < 1e-6f) continue;
+                float w0 = ((b.y - c.y) * (playerStart.x - c.x) + (c.x - b.x) * (playerStart.y - c.y)) / denom;
+                float w1 = ((c.y - a.y) * (playerStart.x - c.x) + (a.x - c.x) * (playerStart.y - c.y)) / denom;
+                float w2 = 1.0f - w0 - w1;
+                if (w0 < -0.01f || w1 < -0.01f || w2 < -0.01f) continue;
+                float z = w0 * a.z + w1 * b.z + w2 * c.z;
+                if (z > bestZ) { bestZ = z; foundNear = true; }
+            }
+            if (!foundNear) {
+                // No triangle under the start at all: use nearest vertex
+                // in XY within 512 units, else the world bounds floor.
+                float bestD2 = 512.0f * 512.0f;
+                for (auto& v : verts) {
+                    float dx = v.x - playerStart.x, dy = v.y - playerStart.y;
+                    float d2 = dx * dx + dy * dy;
+                    if (d2 < bestD2) { bestD2 = d2; bestZ = v.z; foundNear = true; }
+                }
+            }
+            if (foundNear && bestZ > playerStart.z - 1200.0f) {
+                playerStart.z = bestZ;
+                Logger::Inst().Log("game", "spawn fallback floor z=" + std::to_string(bestZ) +
+                                 " (no triangle under PlayerStart; world Model not yet decoded)");
+            } else {
+                Logger::Inst().Log("game", "spawn NOFLOOR (no geometry near PlayerStart; world Model not yet decoded)");
+            }
+        }
+    }
+    playerPos = playerStart;
+    playerVel = {0, 0, 0};
+    playerYaw = 0; playerPitch = 0;
+    health = maxHealth; shield = 0; score = 0; dataPoints = 0;
+    weaponIndex = 0; fireCooldown = 0;
+    invulnTimer = rapidFireTimer = doubleDamageTimer = 0;
+    enemies_.clear();
+    projectiles_.clear();
+    powerups_.clear();
+    SpawnInitialEnemies();
+    for (int i = 0; i < 3; ++i) {
+        Pickup p; p.pos = playerStart + Vec3{120.0f * (i - 1), 150.0f, 40.0f};
+        p.type = 0; p.amount = 25; p.alive = true;
+        pickups_.push_back(p);
+    }
+    PowerUp pu; pu.pos = playerStart + Vec3{0, 300, 60}; pu.type = 1; pu.alive = true;
+    powerups_.push_back(pu);
+    cameraInit_ = false;
+    spawnTimer_ = 0;
+    elapsed_ = 0;
+    Logger::Inst().Log("game", "map loaded: " + path + " pathNodes=" +
+                 std::to_string(pathNodes_.size()) + " spawns=" + std::to_string(spawnPoints_.size()) +
+                 " tris=" + std::to_string(geometry_.indices.size() / 3));
+    return true;
+}
+
+// FBSP Polys layout (verified byte-exact on Map01 Polys30599, 535 bytes):
+//   u8 0x00, i32 count,
+//   per poly: i32 flags, u8 numVerts, FVector Base, FVector Normal,
+//             FVector TextureU, FVector TextureV, numVerts x FVector verts,
+//             i32 linkIndex, compact stream: 0, textureObjIdx, ?, index,
+//             -1 terminator (2 bytes: 81 00, second byte shared with the
+//             next record's flags low byte),
+//   trailing i32 (4 bytes) after the last poly.
+// Texture objIdx is the 2nd compact int of the tail (e.g. -4 = envirock13).
+// Model (BSP) export layout, verified on Map03 #733 (2581 nodes, 1092
+// surfs, 37725 verts, 2580 polys, planarity exact) and Map01 #1022:
+//   [42-byte header for big models; the offset varies for small ones,
+//    so we scan candidate bases 0..64 and keep the parse whose polys
+//    all lie on their node plane (max distance 1.0 world unit)]
+//   CI count, Vectors[nvec] (3xf32),
+//   CI count, Points[npts] (3xf32),
+//   CI count, Nodes: FPlane(4xf32), u64 zoneMask, u8 nodeFlags,
+//     7 compact ints [iVertPool, iSurf, iFront, iBack, iPlane,
+//     iCollisionBound, iRenderBound], u8 iZone0, u8 iZone1,
+//     u8 numVertices, i32 iLeaf0, i32 iLeaf1,
+//   CI count, Surfs: CI textureObjIdx, u32 polyFlags,
+//     6 compact ints [pBase(point idx), vNormal(vec idx),
+//     vTextureU(vec idx), vTextureV(vec idx), iLightMap, iBrushPoly],
+//     i16 panU, i16 panV, CI actorObjIdx,
+//   CI count, Verts: pairs of CI [pVertex(point idx), iSide].
+// A poly is node verts [iVertPool, iVertPool+numVertices) resolved through
+// Points; UV = dot(point - Points[pBase], vecs[vTextureU/V]) plus pan,
+// with V negated (UE1 texture space). Polys may repeat a corner point
+// (degenerate fan triangles are skipped).
+namespace {
+struct ModelSurf {
+    int32_t texObjIdx = 0;
+    int32_t pBase = 0, vNormal = 0, vTexU = 0, vTexV = 0;
+    int32_t panU = 0, panV = 0;
+};
+struct ModelNode {
+    float plane[4] = {0, 0, 0, 0};
+    int32_t iVertPool = 0;
+    int32_t iSurf = 0;
+    int32_t numVerts = 0;
+};
+bool ReadVec3List(ByteReader& rd, std::vector<Vec3>& out, int32_t count) {
+    if (count < 0 || count > 200000) return false;
+    if (rd.Remaining() < static_cast<size_t>(count) * 12) return false;
+    out.reserve(static_cast<size_t>(count));
+    for (int32_t i = 0; i < count; ++i) {
+        Vec3 v{rd.F32(), rd.F32(), rd.F32()};
+        if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) return false;
+        out.push_back(v);
+    }
+    return true;
+}
+} // namespace
+
+void Game::BuildModelGeometry(Package& pkg, std::map<int32_t, std::vector<uint32_t>>& perTex,
+                              float& minX, float& minY, float& minZ,
+                              float& maxX, float& maxY, float& maxZ,
+                              bool bigOnly, int& bigPolys) {
+    bigPolys = 0;
+    int decodedModels = 0, totalPolys = 0;
+    for (int32_t i = 1; i <= pkg.ExportCount(); ++i) {
+        if (pkg.ObjectClass(i) != "Model") continue;
+        const ExportEntry& e = pkg.Export(i);
+        if (e.serialSize < 60 || e.serialOffset < 0) continue;
+        // In bigOnly mode (the world-source probe) only the largest
+        // Model counts: brush Models are small and their polys sit at
+        // the brush origin, not in world space, so they must never
+        // replace the Polys world.
+        if (bigOnly && e.serialSize < 200000) continue;
+        if (static_cast<size_t>(e.serialOffset) + static_cast<size_t>(e.serialSize) > pkg.Data().size()) continue;
+        const uint8_t* raw = pkg.Data().data() + e.serialOffset;
+        size_t rawSize = static_cast<size_t>(e.serialSize);
+        bool done = false;
+        for (int attempt = 0; attempt < 66 && !done; ++attempt) {
+            int base = (attempt == 0) ? 42 : attempt - 1;
+            if (attempt > 0 && base == 42) continue;
+            ByteReader rd(raw, rawSize);
+            rd.Seek(static_cast<size_t>(base));
+            int32_t nvec = rd.CompactInt();
+            std::vector<Vec3> vecs;
+            if (!ReadVec3List(rd, vecs, nvec)) continue;
+            int32_t npts = rd.CompactInt();
+            std::vector<Vec3> pts;
+            if (!ReadVec3List(rd, pts, npts)) continue;
+            int32_t nnodes = rd.CompactInt();
+            if (nnodes <= 0 || nnodes > 100000) continue;
+            std::vector<ModelNode> nodes;
+            nodes.reserve(static_cast<size_t>(nnodes));
+            bool bad = false;
+            for (int32_t ni = 0; ni < nnodes && !bad; ++ni) {
+                if (rd.Remaining() < 16 + 8 + 1 + 3 + 8) { bad = true; break; }
+                ModelNode nd;
+                for (int k = 0; k < 4; ++k) nd.plane[k] = rd.F32();
+                rd.Skip(8);
+                rd.Skip(1);
+                int32_t vals[7] = {0};
+                for (int k = 0; k < 7; ++k) vals[k] = rd.CompactInt();
+                nd.iVertPool = vals[0];
+                nd.iSurf = vals[1];
+                rd.Skip(2);
+                nd.numVerts = rd.U8();
+                rd.Skip(8);
+                if (!std::isfinite(nd.plane[0]) || !std::isfinite(nd.plane[1]) ||
+                    !std::isfinite(nd.plane[2]) || !std::isfinite(nd.plane[3])) bad = true;
+                nodes.push_back(nd);
+            }
+            if (bad) continue;
+            int32_t nsurf = rd.CompactInt();
+            if (nsurf < 0 || nsurf > 50000) continue;
+            std::vector<ModelSurf> surfs;
+            surfs.reserve(static_cast<size_t>(nsurf));
+            for (int32_t si = 0; si < nsurf && !bad; ++si) {
+                ModelSurf sf;
+                sf.texObjIdx = rd.CompactInt();
+                rd.Skip(4);
+                sf.pBase = rd.CompactInt();
+                sf.vNormal = rd.CompactInt();
+                sf.vTexU = rd.CompactInt();
+                sf.vTexV = rd.CompactInt();
+                rd.CompactInt();
+                rd.CompactInt();
+                sf.panU = static_cast<int16_t>(rd.U16());
+                sf.panV = static_cast<int16_t>(rd.U16());
+                rd.CompactInt();
+                surfs.push_back(sf);
+            }
+            if (bad) continue;
+            int32_t nvert = rd.CompactInt();
+            if (nvert < 0 || nvert > 500000) continue;
+            std::vector<int32_t> vertPt;
+            vertPt.reserve(static_cast<size_t>(nvert));
+            for (int32_t vi = 0; vi < nvert && !bad; ++vi) {
+                int32_t a = rd.CompactInt();
+                rd.CompactInt();
+                vertPt.push_back(a);
+            }
+            if (bad) continue;
+            struct CandPoly { const ModelNode* node; const ModelSurf* surf; std::vector<Vec3> pts; };
+            std::vector<CandPoly> cands;
+            int renderable = 0, skippedBad = 0;
+            // A couple of shipped Models (Map26 #1098, Map35 #1701,
+            // Map12 #2252) hold a handful of polys whose stored plane is
+            // 1.5-4 units off their points (real data, not a parse error:
+            // every index is in range and 4777 of 4782 polys are exact).
+            // Skip only the bad polys; accept the Model when at least
+            // 90% of renderable polys pass every check. A wrong header
+            // base still fails: it scrambles vectors/points, so almost
+            // every poly fails the plane test.
+            for (auto& nd : nodes) {
+                if (nd.numVerts < 3) continue;
+                ++renderable;
+                if (nd.iVertPool < 0 || nd.iVertPool + nd.numVerts > nvert ||
+                    nd.iSurf < 0 || nd.iSurf >= nsurf) { ++skippedBad; continue; }
+                const ModelSurf& sf = surfs[static_cast<size_t>(nd.iSurf)];
+                if (sf.pBase < 0 || sf.pBase >= npts ||
+                    sf.vNormal < 0 || sf.vNormal >= nvec ||
+                    sf.vTexU < 0 || sf.vTexU >= nvec ||
+                    sf.vTexV < 0 || sf.vTexV >= nvec) { ++skippedBad; continue; }
+                CandPoly cp;
+                cp.node = &nd;
+                cp.surf = &sf;
+                bool polyOk = true;
+                for (int32_t k = 0; k < nd.numVerts; ++k) {
+                    int32_t pidx = vertPt[static_cast<size_t>(nd.iVertPool + k)];
+                    if (pidx < 0 || pidx >= npts) { polyOk = false; break; }
+                    const Vec3& q = pts[static_cast<size_t>(pidx)];
+                    float d = std::abs(nd.plane[0] * q.x + nd.plane[1] * q.y +
+                                       nd.plane[2] * q.z - nd.plane[3]);
+                    if (d > 1.0f) { polyOk = false; break; }
+                    cp.pts.push_back(q);
+                }
+                if (!polyOk) { ++skippedBad; continue; }
+                cands.push_back(std::move(cp));
+            }
+            if (renderable == 0 || cands.empty() ||
+                static_cast<int>(cands.size()) < (renderable * 9) / 10) continue;
+            for (auto& cp : cands) {
+                const ModelSurf& sf = *cp.surf;
+                const Vec3& bp = pts[static_cast<size_t>(sf.pBase)];
+                const Vec3& tu = vecs[static_cast<size_t>(sf.vTexU)];
+                const Vec3& tv = vecs[static_cast<size_t>(sf.vTexV)];
+                Vec3 n{cp.node->plane[0], cp.node->plane[1], cp.node->plane[2]};
+                Vec3 nn = n.Normalized();
+                if (nn.Length() < 0.5f) nn = {0, 0, 1};
+                struct UVP { Vec3 p; float u, v; };
+                std::vector<UVP> ring;
+                for (auto& q : cp.pts) {
+                    if (!ring.empty()) {
+                        const Vec3& lp = ring.back().p;
+                        if (lp.x == q.x && lp.y == q.y && lp.z == q.z) continue;
+                    }
+                    Vec3 rel = q - bp;
+                    UVP up;
+                    up.p = q;
+                    up.u = Dot(rel, tu) + static_cast<float>(sf.panU);
+                    up.v = -(Dot(rel, tv) + static_cast<float>(sf.panV));
+                    ring.push_back(up);
+                    minX = std::min(minX, q.x); maxX = std::max(maxX, q.x);
+                    minY = std::min(minY, q.y); maxY = std::max(maxY, q.y);
+                    minZ = std::min(minZ, q.z); maxZ = std::max(maxZ, q.z);
+                }
+                if (ring.size() >= 2 && ring.front().p.x == ring.back().p.x &&
+                    ring.front().p.y == ring.back().p.y && ring.front().p.z == ring.back().p.z)
+                    ring.pop_back();
+                if (ring.size() < 3) continue;
+                uint32_t baseIdx = static_cast<uint32_t>(geometry_.verts.size());
+                for (auto& up : ring) {
+                    MapGeometry::Vert gv;
+                    gv.x = up.p.x; gv.y = up.p.y; gv.z = up.p.z;
+                    gv.u = up.u; gv.v = up.v;
+                    gv.nx = nn.x; gv.ny = nn.y; gv.nz = nn.z;
+                    gv.texObjIdx = sf.texObjIdx;
+                    geometry_.verts.push_back(gv);
+                }
+                auto& tri = perTex[sf.texObjIdx];
+                for (size_t vi = 1; vi + 1 < ring.size(); ++vi) {
+                    tri.push_back(baseIdx);
+                    tri.push_back(baseIdx + static_cast<uint32_t>(vi));
+                    tri.push_back(baseIdx + static_cast<uint32_t>(vi + 1));
+                }
+                ++totalPolys;
+            }
+            ++decodedModels;
+            bigPolys += static_cast<int>(cands.size());
+            done = true;
+            Logger::Inst().Log("game", "Model BSP export #" + std::to_string(i) +
+                         " decoded polys=" + std::to_string(cands.size()) +
+                         " nodes=" + std::to_string(nnodes) + " surfs=" + std::to_string(nsurf) +
+                         " base=" + std::to_string(base));
+        }
+    }
+    Logger::Inst().Log("game", "Model BSP decoded models=" + std::to_string(decodedModels) +
+                 " polys=" + std::to_string(totalPolys) +
+                 (bigOnly ? " (big-only probe)" : ""));
+    if (bigOnly && decodedModels == 0) totalPolys = 0;
+}
+
+void Game::BuildGeometry() {
+    geometry_ = MapGeometry();
+    if (!mapPackage_) return;
+    Package& pkg = *mapPackage_;
+    float minX = 1e9f, minY = 1e9f, minZ = 1e9f, maxX = -1e9f, maxY = -1e9f, maxZ = -1e9f;
+    int parsedPolys = 0;
+    int fullObjects = 0;
+    int totalObjects = 0;
+    std::map<int32_t, std::vector<uint32_t>> perTex;
+    // World source choice: on shipped maps the Polys objects and the big
+    // Model export describe the SAME baked world (Map01: Polys 6483
+    // polys vs Model #1022 4811 polys over identical bounds). Merging
+    // both draws the world twice and z-fights. So: probe-decode the big
+    // Model alone first; when it yields a real world (>=500 polys), use
+    // it as the only source. Otherwise fall back to Polys. Small brush
+    // Models are never taken this way (their polys are at the brush
+    // origin, not world space); they were merged before only as extra
+    // geometry, and are now skipped with the probe.
+    int bigPolys = 0;
+    {
+        float pMinX = minX, pMinY = minY, pMinZ = minZ, pMaxX = maxX, pMaxY = maxY, pMaxZ = maxZ;
+        BuildModelGeometry(pkg, perTex, pMinX, pMinY, pMinZ, pMaxX, pMaxY, pMaxZ, true, bigPolys);
+        if (bigPolys >= 500) {
+            minX = pMinX; minY = pMinY; minZ = pMinZ;
+            maxX = pMaxX; maxY = pMaxY; maxZ = pMaxZ;
+            Logger::Inst().Log("game", "world source: big Model only polys=" +
+                         std::to_string(bigPolys) + " (Polys skipped, no double draw)");
+        } else {
+            // Probe found no real world Model. Discard any partial probe
+            // geometry; the Polys path below runs, then all Models
+            // (small brush Models included) are merged as before.
+            int probePolys = bigPolys;
+            perTex.clear();
+            geometry_.verts.clear();
+            bigPolys = 0;
+            Logger::Inst().Log("game", "world source: Polys (big Model polys=" +
+                         std::to_string(probePolys) + " below threshold)");
+        }
+    }
+    if (bigPolys == 0) {
+    for (int32_t i = 1; i <= pkg.ExportCount(); ++i) {
+        if (pkg.ObjectClass(i) != "Polys") continue;
+        ++totalObjects;
+        const ExportEntry& e = pkg.Export(i);
+        if (e.serialSize < 10 || e.serialOffset < 0) continue;
+        if (static_cast<size_t>(e.serialOffset) + static_cast<size_t>(e.serialSize) > pkg.Data().size()) continue;
+        const uint8_t* raw = pkg.Data().data() + e.serialOffset;
+        size_t rawSize = static_cast<size_t>(e.serialSize);
+        ByteReader rd(raw, rawSize);
+        rd.Skip(1);
+        int32_t count = rd.I32();
+        if (count <= 0 || count > 100000) continue;
+        bool failed = false;
+        int okHere = 0;
+        for (int32_t pi = 0; pi < count; ++pi) {
+            int32_t flags = rd.I32();
+            (void)flags;
+            if (rd.Eof()) { failed = true; break; }
+            uint8_t numVerts = rd.U8();
+            if (numVerts < 3 || numVerts > 32) { failed = true; break; }
+            Vec3 baseV{rd.F32(), rd.F32(), rd.F32()};
+            Vec3 normalV{rd.F32(), rd.F32(), rd.F32()};
+            Vec3 texU{rd.F32(), rd.F32(), rd.F32()};
+            Vec3 texV{rd.F32(), rd.F32(), rd.F32()};
+            std::vector<Vec3> verts;
+            verts.reserve(numVerts);
+            bool bad = false;
+            for (int vi = 0; vi < numVerts; ++vi) {
+                if (rd.Remaining() < 12) { bad = true; break; }
+                Vec3 v{rd.F32(), rd.F32(), rd.F32()};
+                if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) { bad = true; break; }
+                if (std::abs(v.x) > 200000.0f || std::abs(v.y) > 200000.0f || std::abs(v.z) > 200000.0f) { bad = true; break; }
+                verts.push_back(v);
+            }
+            if (bad || verts.size() < 3) { failed = true; break; }
+            int32_t link = rd.I32();
+            (void)link;
+            // Tail: exactly 5 compact ints [0, textureObjIdx, ?, 0, -1|0]
+            // (verified on all 389 Polys objects of Map01: 3103+ polys end
+            // exactly 4 bytes before the serial end).
+            int32_t texObjIdx = 0;
+            for (int t = 0; t < 5; ++t) {
+                int32_t v = rd.CompactInt();
+                if (t == 1) texObjIdx = v;
+            }
+            uint32_t baseIdx = static_cast<uint32_t>(geometry_.verts.size());
+            Vec3 n = normalV.Normalized();
+            if (n.Length() < 0.5f) n = {0, 0, 1};
+            Vec3 tu = texU, tv = texV;
+            if (tu.Length() < 1e-4f) tu = {1, 0, 0};
+            if (tv.Length() < 1e-4f) tv = {0, 1, 0};
+            for (auto& v : verts) {
+                MapGeometry::Vert gv;
+                gv.x = v.x; gv.y = v.y; gv.z = v.z;
+                Vec3 rel = v - baseV;
+                gv.u = Dot(rel, tu);
+                gv.v = Dot(rel, tv);
+                gv.nx = n.x; gv.ny = n.y; gv.nz = n.z;
+                gv.texObjIdx = texObjIdx;
+                geometry_.verts.push_back(gv);
+                minX = std::min(minX, v.x); maxX = std::max(maxX, v.x);
+                minY = std::min(minY, v.y); maxY = std::max(maxY, v.y);
+                minZ = std::min(minZ, v.z); maxZ = std::max(maxZ, v.z);
+            }
+            auto& tri = perTex[texObjIdx];
+            for (int vi = 1; vi + 1 < numVerts; ++vi) {
+                tri.push_back(baseIdx);
+                tri.push_back(baseIdx + static_cast<uint32_t>(vi));
+                tri.push_back(baseIdx + static_cast<uint32_t>(vi + 1));
+            }
+            ++parsedPolys;
+            ++okHere;
+        }
+        if (!failed && okHere == count) ++fullObjects;
+    }
+    // Polys fallback keeps the pre-fix merge of small Models: maps with
+    // no big world Model (Bonus01-Bonus05 etc.) drew their brush Models
+    // this way before and grounded on them. bigPolys stays 0 so the
+    // final log keeps the Polys label.
+    if (bigPolys == 0) {
+        int smallModelPolys = 0;
+        BuildModelGeometry(pkg, perTex, minX, minY, minZ, maxX, maxY, maxZ,
+                           false, smallModelPolys);
+    }
+    } // Polys fallback
+    // Group triangles by texture import index so each batch draws with one
+    size_t totalIdx = 0;
+    for (auto& kv : perTex) totalIdx += kv.second.size();
+    geometry_.indices.reserve(totalIdx);
+    for (auto& kv : perTex) {
+        MapGeometry::Batch b;
+        b.texObjIdx = kv.first;
+        b.indexOffset = static_cast<uint32_t>(geometry_.indices.size());
+        b.indexCount = static_cast<uint32_t>(kv.second.size());
+        geometry_.indices.insert(geometry_.indices.end(), kv.second.begin(), kv.second.end());
+        geometry_.batches.push_back(b);
+    }
+    // Chunk each texture batch into draws of <65536 vertices for the GLES2
+    // 16-bit index path. Indices inside a chunk are rebased to the chunk's
+    // lowest vertex (Batch::vertBase), and the renderer offsets vertex
+    // attribute pointers by vertBase per draw. A whole index range is one
+    // chunk when it already fits.
+    if (!geometry_.verts.empty()) {
+        geometry_.boundsMin = {minX, minY, minZ};
+        geometry_.boundsMax = {maxX, maxY, maxZ};
+        geometry_.valid = true;
+        std::vector<MapGeometry::Batch> chunked = geometry_.batches;
+        geometry_.batches.clear();
+        geometry_.indices16.clear();
+        for (auto& b : chunked) {
+            size_t begin = b.indexOffset;
+            size_t end = begin + b.indexCount;
+            while (begin < end) {
+                uint32_t lo = UINT32_MAX, hi = 0;
+                size_t scanEnd = begin;
+                while (scanEnd < end) {
+                    uint32_t L = UINT32_MAX, H = 0;
+                    for (size_t t = scanEnd; t < end && t < scanEnd + 3; ++t) {
+                        uint32_t ix = geometry_.indices[t];
+                        L = std::min(L, ix); H = std::max(H, ix);
+                    }
+                    if (std::min(lo, L) + 65535u < std::max(hi, H) && scanEnd > begin) break;
+                    lo = std::min(lo, L);
+                    hi = std::max(hi, H);
+                    scanEnd += 3;
+                }
+                if (scanEnd == begin) scanEnd = begin + 3; // single tri, cannot split further
+                MapGeometry::Batch nb;
+                nb.texObjIdx = b.texObjIdx;
+                nb.vertBase = lo;
+                nb.indexOffset = static_cast<uint32_t>(geometry_.indices16.size());
+                for (size_t t = begin; t < scanEnd; ++t)
+                    geometry_.indices16.push_back(static_cast<uint16_t>(geometry_.indices[t] - lo));
+                nb.indexCount = static_cast<uint32_t>(scanEnd - begin);
+                geometry_.batches.push_back(nb);
+                begin = scanEnd;
+            }
+        }
+    }
+    Logger::Inst().Log("game", "FBSP polys parsed=" + std::to_string(parsedPolys) +
+                 " objects=" + std::to_string(fullObjects) + "/" + std::to_string(totalObjects) +
+                 " verts=" + std::to_string(geometry_.verts.size()) +
+                 " tris=" + std::to_string(geometry_.indices.size() / 3) +
+                 " batches=" + std::to_string(geometry_.batches.size()) +
+                 (bigPolys >= 500 ? " (Model world)" : ""));
+}
+
+void Game::SpawnEnemyAt(const Vec3& p, const std::string& kind) {
+    Enemy e;
+    e.pos = p;
+    e.kind = kind;
+    e.yaw = std::atan2(0.0f, 1.0f);
+    if (kind == "Snakeman") { e.maxHealth = 180; e.radius = 40; }
+    else if (kind == "ArmoredDrone") { e.maxHealth = 300; e.radius = 44; }
+    else if (kind == "Cactus") { e.maxHealth = 40; e.radius = 28; }
+    else { e.maxHealth = 100; e.radius = 34; }
+    e.health = e.maxHealth;
+    e.wanderDir = {1, 0, 0};
+    enemies_.push_back(e);
+}
+
+void Game::SpawnInitialEnemies() {
+    const char* kinds[] = {"Sectoid", "Snakeman", "ArmoredDrone", "Sectoid", "Cactus"};
+    int spawned = 0;
+    for (size_t i = 0; i < spawnPoints_.size() && spawned < 12; ++i) {
+        float d = (spawnPoints_[i] - playerPos).Length();
+        if (d < 600.0f) continue;
+        SpawnEnemyAt(spawnPoints_[i], kinds[spawned % 5]);
+        ++spawned;
+    }
+    // Fallback: ring around path nodes.
+    if (spawned == 0 && !pathNodes_.empty()) {
+        for (int i = 0; i < 6 && i < static_cast<int>(pathNodes_.size()); ++i) {
+            SpawnEnemyAt(pathNodes_[static_cast<size_t>(i)], kinds[i % 5]);
+            ++spawned;
+        }
+    }
+    Logger::Inst().Log("game", "spawned enemies=" + std::to_string(spawned));
+}
+
+bool Game::TraceGround(const Vec3& pos, float& outZ) const {
+    // Raycast down against triangles containing (x,y): slab test via
+    // barycentric in XY, then interpolate Z. Brute force over parsed
+    // geometry is fine (maps are a few thousand tris).
+    bool found = false;
+    float best = -1e18f;
+    const auto& verts = geometry_.verts;
+    const auto& idx = geometry_.indices;
+    for (size_t t = 0; t + 2 < idx.size(); t += 3) {
+        const auto& a = verts[idx[t]];
+        const auto& b = verts[idx[t + 1]];
+        const auto& c = verts[idx[t + 2]];
+        float denom = (b.y - c.y) * (a.x - c.x) + (c.x - b.x) * (a.y - c.y);
+        if (std::abs(denom) < 1e-6f) continue;
+        float w0 = ((b.y - c.y) * (pos.x - c.x) + (c.x - b.x) * (pos.y - c.y)) / denom;
+        float w1 = ((c.y - a.y) * (pos.x - c.x) + (a.x - c.x) * (pos.y - c.y)) / denom;
+        float w2 = 1.0f - w0 - w1;
+        if (w0 < -0.01f || w1 < -0.01f || w2 < -0.01f) continue;
+        float z = w0 * a.z + w1 * b.z + w2 * c.z;
+        if (z <= pos.z + 1.0f && z > best) { best = z; found = true; }
+    }
+    if (found) outZ = best;
+    return found;
+}
+
+bool Game::CollideCircle(Vec3& pos, float radius) const {
+    // Push out of geometry bounds and away from triangle edges in XY.
+    // Simple version: clamp inside BSP bounds with margin.
+    bool hit = false;
+    if (geometry_.valid) {
+        Vec3 mn = geometry_.boundsMin, mx = geometry_.boundsMax;
+        float m = radius;
+        if (pos.x < mn.x + m) { pos.x = mn.x + m; hit = true; }
+        if (pos.x > mx.x - m) { pos.x = mx.x - m; hit = true; }
+        if (pos.y < mn.y + m) { pos.y = mn.y + m; hit = true; }
+        if (pos.y > mx.y - m) { pos.y = mx.y - m; hit = true; }
+    }
+    return hit;
+}
+
+void Game::RespawnPlayer() {
+    health = maxHealth;
+    shield = 0;
+    playerVel = {0, 0, 0};
+    if (!pathNodes_.empty()) playerPos = pathNodes_[0] + Vec3{0, 0, 64};
+    invulnTimer = 2.0f;
+}
+
+void Game::NextMap() {
+    if (mapFiles_.empty()) return;
+    mapIndex_ = (mapIndex_ + 1) % static_cast<int>(mapFiles_.size());
+    pickups_.clear(); powerups_.clear(); enemies_.clear(); projectiles_.clear();
+    textureCache_.clear();
+    batchTextures_.clear();
+    LoadMap(mapFiles_[static_cast<size_t>(mapIndex_)]);
+}
+
+void Game::PrevMap() {
+    if (mapFiles_.empty()) return;
+    mapIndex_ = (mapIndex_ - 1 + static_cast<int>(mapFiles_.size())) % static_cast<int>(mapFiles_.size());
+    pickups_.clear(); powerups_.clear(); enemies_.clear(); projectiles_.clear();
+    textureCache_.clear();
+    batchTextures_.clear();
+    LoadMap(mapFiles_[static_cast<size_t>(mapIndex_)]);
+}
+
+void Game::FireWeapon() {
+    const WeaponDef& w = kWeapons[weaponIndex % kWeaponCount];
+    Vec3 fwd{std::cos(playerYaw) * std::cos(playerPitch),
+             std::sin(playerYaw) * std::cos(playerPitch),
+             std::sin(playerPitch)};
+    Projectile pr;
+    pr.pos = playerPos + Vec3{0, 0, 56} + fwd * 48.0f;
+    pr.vel = fwd * w.speed;
+    pr.life = 2.5f;
+    pr.damage = w.damage * (doubleDamageTimer > 0 ? 2.0f : 1.0f);
+    pr.fromPlayer = true;
+    projectiles_.push_back(pr);
+    // Muzzle feedback shake tiny.
+    playerPitch += 0.002f;
+}
+
+void Game::UpdateEnemies(float dt) {
+    for (auto& e : enemies_) {
+        if (!e.alive) continue;
+        e.attackCooldown -= dt;
+        e.wanderTimer -= dt;
+        Vec3 toPlayer = playerPos - e.pos;
+        float dist = toPlayer.Length();
+        Vec3 dir = dist > 1e-4f ? toPlayer * (1.0f / dist) : Vec3{1, 0, 0};
+        e.yaw = std::atan2(dir.y, dir.x);
+        float speed = 0;
+        if (dist > 900.0f) {
+            // Wander toward nearest path node.
+            if (e.wanderTimer <= 0) {
+                e.wanderTimer = 2.0f + std::rand() % 200 / 100.0f;
+                if (!pathNodes_.empty())
+                    e.wanderDir = (pathNodes_[std::rand() % pathNodes_.size()] - e.pos).Normalized();
+            }
+            e.pos += e.wanderDir * (140.0f * dt);
+            speed = 140;
+        } else if (dist > 220.0f) {
+            e.pos += dir * (210.0f * dt);
+            speed = 210;
+        } else {
+            // In attack range: strafe slightly and shoot.
+            float strafe = std::sin(elapsed_ * 1.7f + e.pos.x * 0.01f) > 0 ? 1.0f : -1.0f;
+            Vec3 side{-dir.y, dir.x, 0};
+            e.pos += side * strafe * 60.0f * dt;
+            if (e.attackCooldown <= 0) {
+                e.attackCooldown = 0.9f + (std::rand() % 100) / 200.0f;
+                if (dist < 700.0f) {
+                    Projectile pr;
+                    pr.pos = e.pos + Vec3{0, 0, 48};
+                    Vec3 aim = (playerPos + Vec3{0, 0, 40} - pr.pos).Normalized();
+                    // Inaccuracy grows with distance.
+                    float inacc = 0.04f + dist * 0.00008f;
+                    aim.x += (std::rand() / (float)RAND_MAX - 0.5f) * inacc;
+                    aim.y += (std::rand() / (float)RAND_MAX - 0.5f) * inacc;
+                    aim.z += (std::rand() / (float)RAND_MAX - 0.5f) * inacc * 0.5f;
+                    pr.vel = aim.Normalized() * 900.0f;
+                    pr.life = 3.0f;
+                    pr.damage = 8.0f;
+                    pr.fromPlayer = false;
+                    projectiles_.push_back(pr);
+                }
+            }
+        }
+        (void)speed;
+        // Ground stick.
+        float gz = 0;
+        if (TraceGround(e.pos + Vec3{0, 0, 200}, gz)) e.pos.z = gz;
+        CollideCircle(e.pos, e.radius);
+        if (e.health <= 0) {
+            e.alive = false;
+            score += e.kind == "ArmoredDrone" ? 500 : (e.kind == "Snakeman" ? 250 : 100);
+            dataPoints += 10;
+            int dropRoll = std::rand() % 100;
+            if (dropRoll < 35) {
+                Pickup p; p.pos = e.pos + Vec3{0, 0, 24}; p.type = (std::rand() % 4); p.amount = 20; p.alive = true;
+                pickups_.push_back(p);
+            }
+        }
+    }
+    // Wave respawn pressure.
+    spawnTimer_ -= dt;
+    if (spawnTimer_ <= 0) {
+        spawnTimer_ = 8.0f;
+        int alive = 0;
+        for (auto& e : enemies_) if (e.alive) ++alive;
+        if (alive < 10 && !spawnPoints_.empty()) {
+            Vec3 sp = spawnPoints_[std::rand() % spawnPoints_.size()];
+            static const char* kinds[] = {"Sectoid", "Snakeman", "ArmoredDrone"};
+            SpawnEnemyAt(sp, kinds[std::rand() % 3]);
+        }
+    }
+}
+
+void Game::UpdateProjectiles(float dt) {
+    std::vector<Projectile> kept;
+    kept.reserve(projectiles_.size());
+    for (auto& pr : projectiles_) {
+        pr.pos += pr.vel * dt;
+        pr.life -= dt;
+        if (pr.life <= 0) continue;
+        bool dead = false;
+        // Ground hit.
+        float gz = 0;
+        if (TraceGround(pr.pos + Vec3{0, 0, 40}, gz) && pr.pos.z < gz + 2.0f) dead = true;
+        if (pr.fromPlayer) {
+            for (auto& e : enemies_) {
+                if (!e.alive) continue;
+                Vec3 c = e.pos + Vec3{0, 0, e.height * 0.5f};
+                if ((pr.pos - c).Length() < e.radius + 14.0f) {
+                    e.health -= pr.damage;
+                    dead = true;
+                    break;
+                }
+            }
+        } else {
+            Vec3 c = playerPos + Vec3{0, 0, 48};
+            if ((pr.pos - c).Length() < 40.0f) {
+                if (invulnTimer <= 0) {
+                    if (shield > 0) {
+                        shield -= pr.damage;
+                        if (shield < 0) { health += shield; shield = 0; }
+                    } else {
+                        health -= pr.damage;
+                    }
+                }
+                dead = true;
+            }
+        }
+        if (!dead) kept.push_back(pr);
+    }
+    projectiles_.swap(kept);
+    if (health <= 0) {
+        RespawnPlayer();
+    }
+}
+
+void Game::UpdatePickups(float dt) {
+    for (auto& p : pickups_) {
+        if (!p.alive) continue;
+        p.bobPhase += dt * 3.0f;
+        float d = (p.pos - (playerPos + Vec3{0, 0, 32})).Length();
+        if (d < 64.0f) {
+            p.alive = false;
+            switch (p.type) {
+                case 0: health = std::min(maxHealth, health + p.amount); break;
+                case 1: shield = std::min(maxShield, shield + p.amount); break;
+                case 2: dataPoints += static_cast<int32_t>(p.amount); score += 50; break;
+                case 3: break; // ammo: weapons are energy-based here
+            }
+        }
+    }
+    for (auto& pu : powerups_) {
+        if (!pu.alive) continue;
+        float d = (pu.pos - (playerPos + Vec3{0, 0, 32})).Length();
+        if (d < 72.0f) {
+            pu.alive = false;
+            if (pu.type == 0) invulnTimer = 8.0f;
+            else if (pu.type == 1) rapidFireTimer = 12.0f;
+            else if (pu.type == 2) doubleDamageTimer = 12.0f;
+            score += 200;
+        }
+    }
+}
+
+void Game::Update(float dt, const InputState& input) {
+    lastInput_ = input;
+    // Pause gate: the touch Pause button freezes the world but the frame
+    // still renders (the render thread keeps presenting), so the player
+    // sees the frozen scene with the PAUSED panel. Only the toggle
+    // itself is processed while paused.
+    if (input.pauseToggle) paused = !paused;
+    if (input.autoFireToggle) autoFireOn = !autoFireOn;
+    if (paused) { sprinting = false; hintShown = false; return; }
+
+    // Fast-forward: brief 3x burst, decays back to normal speed.
+    if (input.fastForward) gameSpeed_ = 3.0f;
+    gameSpeed_ += (1.0f - gameSpeed_) * std::min(1.0f, 1.5f * dt);
+    float sdt = dt * gameSpeed_;
+
+    elapsed_ += sdt;
+    // Timers
+    if (invulnTimer > 0) invulnTimer -= sdt;
+    if (rapidFireTimer > 0) rapidFireTimer -= sdt;
+    if (doubleDamageTimer > 0) doubleDamageTimer -= sdt;
+    if (fireCooldown > 0) fireCooldown -= sdt;
+    if (hintTimer_ > 0) hintTimer_ -= sdt;
+    hintShown = hintTimer_ > 0;
+
+    // Weapon switching (edge handled by caller toggling flags; here we
+    // treat weaponNext/weaponPrev pulses as one-step switches).
+    if (input.weaponNext) {
+        weaponIndex = (weaponIndex + 1) % kWeaponCount;
+    }
+    if (input.weaponPrev) {
+        weaponIndex = (weaponIndex - 1 + kWeaponCount) % kWeaponCount;
+    }
+    if (input.weaponSelect >= 0 && input.weaponSelect < kWeaponCount) {
+        weaponIndex = input.weaponSelect;
+    }
+
+    // Aim: touch drag delta (radians) rotates yaw/pitch directly.
+    // Squared response gives fine control for small drags and fast
+    // turns for big flicks.
+    auto aimCurve = [](float v) {
+        float a = std::abs(v);
+        return (v < 0 ? -1.0f : 1.0f) * (v * (0.35f + 0.65f * a));
+    };
+    playerYaw += aimCurve(input.aimX) * 2.6f * (dt > 0 ? 1.0f : 0.0f);
+    playerPitch -= aimCurve(input.aimY) * 2.6f * (dt > 0 ? 1.0f : 0.0f);
+    const float maxPitch = 1.35f;
+    playerPitch = std::clamp(playerPitch, -maxPitch, maxPitch);
+
+    // Movement relative to camera yaw (full 360 degree analog stick).
+    Vec3 fwd{std::cos(playerYaw), std::sin(playerYaw), 0};
+    Vec3 right{-std::sin(playerYaw), std::cos(playerYaw), 0};
+    Vec3 wish = fwd * input.moveY + right * input.moveX;
+    float wishLen = wish.Length();
+    if (wishLen > 1.0f) wish = wish * (1.0f / wishLen);
+    // Sprint when the stick is pushed to its outer edge.
+    sprinting = input.sprint && wishLen > 0.05f;
+    Vec3 wishDir = wishLen > 1e-4f ? wish * (1.0f / wishLen) : Vec3{0, 0, 0};
+    const float walkSpeed = 420.0f;
+    const float moveSpeed = sprinting ? walkSpeed * 1.85f : walkSpeed;
+    Vec3 horizVel = wish * moveSpeed;
+    // Smooth acceleration.
+    const float accel = 10.0f;
+    float blend = std::min(1.0f, accel * sdt);
+    playerVel.x += (horizVel.x - playerVel.x) * blend;
+    playerVel.y += (horizVel.y - playerVel.y) * blend;
+
+    // Dodge / somersault: a quick roll in the current wish direction
+    // (stick direction, else facing). 0.35 s burst, ignores normal accel.
+    if (input.dodge && dodgeTimer_ <= 0) {
+        dodgeTimer_ = 0.35f;
+        Vec3 dir = wishLen > 0.05f ? wishDir : fwd;
+        playerVel.x = dir.x * 1150.0f;
+        playerVel.y = dir.y * 1150.0f;
+        if (grounded) {
+            playerVel.z = 380.0f;
+            grounded = false;
+        }
+    }
+    if (dodgeTimer_ > 0) {
+        dodgeTimer_ -= sdt;
+        dodgeActive = dodgeTimer_ > 0;
+    } else {
+        dodgeActive = false;
+    }
+
+    // Gravity + jump / jumpjets. Holding Jump in the air thrusts upward
+    // (the jetpack from Enforcer), capped so it cannot climb foreverfast.
+    const float gravity = -1400.0f;
+    playerVel.z += gravity * sdt;
+    if (input.jump) {
+        if (grounded) {
+            playerVel.z = 620.0f;
+            grounded = false;
+        } else if (playerVel.z < 300.0f) {
+            playerVel.z += 2400.0f * sdt;
+            if (playerVel.z > 300.0f) playerVel.z = 300.0f;
+        }
+    }
+    const float prevZ = playerPos.z;
+    playerPos += playerVel * sdt;
+    CollideCircle(playerPos, 28.0f);
+    // Trace from the pre-move height so a fast fall cannot pass through a
+    // floor between two frames (the trace only accepts surfaces at or below
+    // the probe height). A small lift allows low step-ups.
+    float gz = 0;
+    Vec3 probe{playerPos.x, playerPos.y, prevZ + 20.0f};
+    if (TraceGround(probe, gz)) {
+        if (playerPos.z <= gz && playerVel.z <= 0) {
+            playerPos.z = gz;
+            playerVel.z = 0;
+            grounded = true;
+        } else if (playerPos.z > gz + 2.0f) {
+            grounded = false;
+        }
+    } else {
+        grounded = false;
+    }
+    // Safety net: never fall out of the world if the floor mesh is missing
+    // under the player.
+    if (geometry_.valid && playerPos.z < geometry_.boundsMin.z - 128.0f) {
+        RespawnPlayer();
+        playerPos.z = std::max(playerPos.z, geometry_.boundsMin.z + 64.0f);
+    }
+
+    // Hint arrow: point at the nearest living enemy for ~2.5 s.
+    if (input.hint) hintTimer_ = 2.5f;
+
+    // Fire. Main trigger uses the weapon rate. Alt-Fire is a slower,
+    // stronger shot (double damage, longer cooldown). Auto-Fire (the
+    // option) keeps firing while an enemy sits near the crosshair.
+    bool wantFire = input.fire;
+    bool wantAlt = input.altFire || input.special;
+    if (input.autoFire && fireCooldown <= 0) {
+        Vec3 aimDir2{std::cos(playerYaw) * std::cos(playerPitch),
+                     std::sin(playerYaw) * std::cos(playerPitch),
+                     std::sin(playerPitch)};
+        for (auto& e : enemies_) {
+            if (!e.alive) continue;
+            Vec3 to = (e.pos + Vec3{0, 0, 48}) - (playerPos + Vec3{0, 0, 56});
+            float d = to.Length();
+            if (d < 1.0f || d > 4000.0f) continue;
+            float dot = Dot(to * (1.0f / d), aimDir2);
+            if (dot > 0.985f) { wantFire = true; break; }
+        }
+    }
+    if ((wantFire || wantAlt) && fireCooldown <= 0) {
+        if (wantAlt && !wantFire) {
+            float rate = kWeapons[weaponIndex % kWeaponCount].rate;
+            if (rapidFireTimer > 0) rate *= 0.45f;
+            FireWeapon();
+            // Alt shot hurts twice and cools down slower.
+            if (!projectiles_.empty()) projectiles_.back().damage *= 2.0f;
+            fireCooldown = rate * 2.2f;
+        } else {
+            float rate = kWeapons[weaponIndex % kWeaponCount].rate;
+            if (rapidFireTimer > 0) rate *= 0.45f;
+            FireWeapon();
+            fireCooldown = rate;
+        }
+    }
+
+    UpdateEnemies(sdt);
+    UpdateProjectiles(sdt);
+    UpdatePickups(sdt);
+
+    // Third-person camera: behind player along -aim, elevated.
+    Vec3 aimDir{std::cos(playerYaw) * std::cos(playerPitch),
+                std::sin(playerYaw) * std::cos(playerPitch),
+                std::sin(playerPitch)};
+    Vec3 desiredCamPos = playerPos + Vec3{0, 0, 90} - aimDir * 320.0f + Vec3{0, 0, 40};
+    // Keep camera above ground.
+    float cgz = 0;
+    if (TraceGround(desiredCamPos + Vec3{0, 0, 10}, cgz) && desiredCamPos.z < cgz + 24.0f)
+        desiredCamPos.z = cgz + 24.0f;
+    if (!cameraInit_) {
+        camera_.pos = desiredCamPos;
+        cameraInit_ = true;
+    } else {
+        float k = std::min(1.0f, 14.0f * sdt);
+        camera_.pos += (desiredCamPos - camera_.pos) * k;
+    }
+    camera_.yaw = playerYaw;
+    camera_.pitch = playerPitch;
+}
+
+// --------------------------------------------------------------- Rendering
+void Game::Render(Renderer& renderer) {
+    auto* rn = static_cast<RendererNative*>(renderer.native);
+    if (!rn) return;
+    int W = rn->width, H = rn->height;
+    if (W <= 0 || H <= 0) return;
+    glViewport(0, 0, W, H);
+    glDisable(GL_DEPTH_TEST);
+    glClearColor(0.04f, 0.05f, 0.09f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    float aspect = static_cast<float>(W) / static_cast<float>(H);
+    Mat4 proj = Mat4::Perspective(camera_.fovY, aspect, 5.0f, 20000.0f);
+    Mat4 view = camera_.ViewMatrix();
+    Mat4 model = Mat4::Identity();
+    Mat4 mvp = proj * view * model;
+
+    // ---- World geometry: one textured draw per texture batch.
+    if (geometry_.valid && !geometry_.verts.empty()) {
+        if (glEpoch_ != rn->textureEpoch) {
+            rn->textures.clear();
+            glEpoch_ = rn->textureEpoch;
+        }
+        glUseProgram(rn->worldProgram);
+        GLint locMVP = glGetUniformLocation(rn->worldProgram, "uMVP");
+        GLint locModel = glGetUniformLocation(rn->worldProgram, "uModel");
+        GLint locTex = glGetUniformLocation(rn->worldProgram, "uTex");
+        GLint locTint = glGetUniformLocation(rn->worldProgram, "uTint");
+        GLint locLight = glGetUniformLocation(rn->worldProgram, "uLightDir");
+        GLint locUVScale = glGetUniformLocation(rn->worldProgram, "uUVScale");
+        GLint locUseTex = glGetUniformLocation(rn->worldProgram, "uUseTex");
+        glUniformMatrix4fv(locMVP, 1, GL_FALSE, mvp.m);
+        glUniformMatrix4fv(locModel, 1, GL_FALSE, model.m);
+        glUniform4f(locTint, 0.92f, 0.94f, 1.0f, 1.0f);
+        float lx = 0.4f, ly = 0.3f, lz = 0.85f;
+        float ll = std::sqrt(lx * lx + ly * ly + lz * lz);
+        glUniform3f(locLight, lx / ll, ly / ll, lz / ll);
+        glUniform1f(locUseTex, 1.0f);
+        glUniform1i(locTex, 0);
+        glActiveTexture(GL_TEXTURE0);
+        // Polys are stored wound counter-clockwise around their outward
+        // normal, so back-face culling drops terrain/back sides seen from
+        // below (e.g. the outdoor rock shell above corridors).
+        glEnable(GL_CULL_FACE);
+        glCullFace(GL_BACK);
+        glFrontFace(GL_CCW);
+
+        glBindBuffer(GL_ARRAY_BUFFER, rn->vbo);
+        // Upload interleaved world verts (8 floats each). UVs stay in raw
+        // texel coordinates; each batch scales by 1/texture size.
+        {
+            std::vector<WorldVert> tmp;
+            tmp.reserve(geometry_.verts.size());
+            for (auto& v : geometry_.verts)
+                tmp.push_back({v.x, v.y, v.z, v.u, v.v, v.nx, v.ny, v.nz});
+            glBufferData(GL_ARRAY_BUFFER, tmp.size() * sizeof(WorldVert), tmp.data(), GL_STREAM_DRAW);
+        }
+        GLint aPos = glGetAttribLocation(rn->worldProgram, "aPos");
+        GLint aUV = glGetAttribLocation(rn->worldProgram, "aUV");
+        GLint aNormal = glGetAttribLocation(rn->worldProgram, "aNormal");
+        glEnableVertexAttribArray(static_cast<GLuint>(aPos));
+        glEnableVertexAttribArray(static_cast<GLuint>(aUV));
+        glEnableVertexAttribArray(static_cast<GLuint>(aNormal));
+        glVertexAttribPointer(static_cast<GLuint>(aPos), 3, GL_FLOAT, GL_FALSE, sizeof(WorldVert), reinterpret_cast<void*>(0));
+        glVertexAttribPointer(static_cast<GLuint>(aUV), 2, GL_FLOAT, GL_FALSE, sizeof(WorldVert), reinterpret_cast<void*>(offsetof(WorldVert, u)));
+        glVertexAttribPointer(static_cast<GLuint>(aNormal), 3, GL_FLOAT, GL_FALSE, sizeof(WorldVert), reinterpret_cast<void*>(offsetof(WorldVert, nx)));
+        for (size_t bi = 0; bi < geometry_.batches.size(); ++bi) {
+            const MapGeometry::Batch& b = geometry_.batches[bi];
+            if (bi >= batchTextures_.size() || !batchTextures_[bi].valid) continue;
+            const TextureImage& img = batchTextures_[bi];
+            auto tit = rn->textures.find(b.texObjIdx);
+            if (tit == rn->textures.end()) {
+                GLuint id = 0;
+                glGenTextures(1, &id);
+                glBindTexture(GL_TEXTURE_2D, id);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img.width, img.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, img.rgba.data());
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+                tit = rn->textures.emplace(b.texObjIdx, id).first;
+            }
+            glBindTexture(GL_TEXTURE_2D, tit->second);
+            glUniform2f(locUVScale, 1.0f / static_cast<float>(img.width), 1.0f / static_cast<float>(img.height));
+            if (!geometry_.indices16.empty()) {
+                const void* vb = reinterpret_cast<const void*>(
+                    static_cast<uintptr_t>(b.vertBase) * sizeof(WorldVert));
+                glVertexAttribPointer(static_cast<GLuint>(aPos), 3, GL_FLOAT, GL_FALSE, sizeof(WorldVert), vb);
+                glVertexAttribPointer(static_cast<GLuint>(aUV), 2, GL_FLOAT, GL_FALSE, sizeof(WorldVert),
+                                      reinterpret_cast<const void*>(offsetof(WorldVert, u) +
+                                        static_cast<uintptr_t>(b.vertBase) * sizeof(WorldVert)));
+                glVertexAttribPointer(static_cast<GLuint>(aNormal), 3, GL_FLOAT, GL_FALSE, sizeof(WorldVert),
+                                      reinterpret_cast<const void*>(offsetof(WorldVert, nx) +
+                                        static_cast<uintptr_t>(b.vertBase) * sizeof(WorldVert)));
+                glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(b.indexCount), GL_UNSIGNED_SHORT,
+                               geometry_.indices16.data() + b.indexOffset);
+            }
+        }
+        {
+            GLenum err = glGetError();
+            static bool loggedErr = false;
+            if (err != GL_NO_ERROR && !loggedErr) {
+                loggedErr = true;
+                Logger::Inst().Log("gl", "error after world pass: 0x" + std::to_string(err));
+            }
+        }
+        glDisable(GL_CULL_FACE);
+        glDisableVertexAttribArray(static_cast<GLuint>(aPos));
+        glDisableVertexAttribArray(static_cast<GLuint>(aUV));
+        glDisableVertexAttribArray(static_cast<GLuint>(aNormal));
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+    }
+
+    // ---- Entities as colored boxes (player cyan, enemies red shades,
+    // projectiles yellow tracer quads, pickups green/blue discs).
+    auto drawBox = [&](const Vec3& center, float sx, float sy, float sz,
+                       float r, float g, float b) {
+        // Simple billboarded-ish box approximated with 2 triangles facing camera.
+        Vec3 right = camera_.Right(), up = camera_.Up();
+        Vec3 corners[4] = {
+            center - right * sx * 0.5f - up * sz * 0.5f,
+            center + right * sx * 0.5f - up * sz * 0.5f,
+            center + right * sx * 0.5f + up * sz * 0.5f,
+            center - right * sx * 0.5f + up * sz * 0.5f,
+        };
+        (void)sy;
+        WorldVert verts[4];
+        for (int i = 0; i < 4; ++i) {
+            verts[i] = {corners[i].x, corners[i].y, corners[i].z, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+        }
+        glUseProgram(rn->worldProgram);
+        GLint locMVP = glGetUniformLocation(rn->worldProgram, "uMVP");
+        GLint locModel = glGetUniformLocation(rn->worldProgram, "uModel");
+        GLint locTint = glGetUniformLocation(rn->worldProgram, "uTint");
+        GLint locLight = glGetUniformLocation(rn->worldProgram, "uLightDir");
+        GLint locUVScale = glGetUniformLocation(rn->worldProgram, "uUVScale");
+        GLint locUseTex = glGetUniformLocation(rn->worldProgram, "uUseTex");
+        glUniformMatrix4fv(locMVP, 1, GL_FALSE, mvp.m);
+        glUniformMatrix4fv(locModel, 1, GL_FALSE, model.m);
+        glUniform4f(locTint, r, g, b, 1.0f);
+        glUniform3f(locLight, 0.0f, 0.0f, 1.0f);
+        glUniform2f(locUVScale, 1.0f, 1.0f);
+        glUniform1f(locUseTex, 0.0f);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, rn->texture); // 1x1 white fallback
+        glBindBuffer(GL_ARRAY_BUFFER, rn->quadVbo);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STREAM_DRAW);
+        GLint aPos = glGetAttribLocation(rn->worldProgram, "aPos");
+        GLint aUV = glGetAttribLocation(rn->worldProgram, "aUV");
+        GLint aNormal = glGetAttribLocation(rn->worldProgram, "aNormal");
+        glEnableVertexAttribArray(static_cast<GLuint>(aPos));
+        glEnableVertexAttribArray(static_cast<GLuint>(aUV));
+        glEnableVertexAttribArray(static_cast<GLuint>(aNormal));
+        glVertexAttribPointer(static_cast<GLuint>(aPos), 3, GL_FLOAT, GL_FALSE, sizeof(WorldVert), reinterpret_cast<void*>(0));
+        glVertexAttribPointer(static_cast<GLuint>(aUV), 2, GL_FLOAT, GL_FALSE, sizeof(WorldVert), reinterpret_cast<void*>(offsetof(WorldVert, u)));
+        glVertexAttribPointer(static_cast<GLuint>(aNormal), 3, GL_FLOAT, GL_FALSE, sizeof(WorldVert), reinterpret_cast<void*>(offsetof(WorldVert, nx)));
+        glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+        glDisableVertexAttribArray(static_cast<GLuint>(aPos));
+        glDisableVertexAttribArray(static_cast<GLuint>(aUV));
+        glDisableVertexAttribArray(static_cast<GLuint>(aNormal));
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+    };
+
+    drawBox(playerPos + Vec3{0, 0, 48}, 56, 56, 96, 0.2f, 0.7f, 1.0f);
+    for (auto& e : enemies_) {
+        if (!e.alive) continue;
+        float gr = e.kind == "ArmoredDrone" ? 0.9f : 0.85f;
+        float gg = e.kind == "Snakeman" ? 0.5f : 0.25f;
+        drawBox(e.pos + Vec3{0, 0, e.height * 0.5f}, e.radius * 2, e.radius * 2, e.height, gr, gg, 0.2f);
+    }
+    for (auto& pr : projectiles_) {
+        drawBox(pr.pos, 14, 14, 14, pr.fromPlayer ? 1.0f : 0.9f, pr.fromPlayer ? 0.9f : 0.3f, 0.2f);
+    }
+    for (auto& p : pickups_) {
+        if (!p.alive) continue;
+        float bob = std::sin(p.bobPhase) * 6.0f;
+        float r = p.type == 0 ? 0.2f : (p.type == 1 ? 0.3f : 0.9f);
+        float g = p.type == 0 ? 1.0f : (p.type == 1 ? 0.5f : 0.9f);
+        float b = p.type == 0 ? 0.3f : (p.type == 1 ? 1.0f : 0.2f);
+        drawBox(p.pos + Vec3{0, 0, bob}, 28, 28, 28, r, g, b);
+    }
+    for (auto& pu : powerups_) {
+        if (!pu.alive) continue;
+        drawBox(pu.pos, 36, 36, 36, 1.0f, 0.85f, 0.1f);
+    }
+
+    // ---- HUD pass (2D): health/shield bars, score, weapon, crosshair,
+    // touch sticks echoed from InputState is drawn in main loop; here we
+    // draw bars + center crosshair + top-left info panel.
+    glDisable(GL_DEPTH_TEST);
+    glUseProgram(rn->hudProgram);
+    GLint hRes = glGetUniformLocation(rn->hudProgram, "uRes");
+    glUniform2f(hRes, static_cast<float>(W), static_cast<float>(H));
+    GLint aPos = glGetAttribLocation(rn->hudProgram, "aPos");
+    GLint aColor = glGetAttribLocation(rn->hudProgram, "aColor");
+    // Attribute pointers capture the currently bound array buffer, so bind
+    // the HUD VBO before setting them (otherwise they look like client-side
+    // pointers at small offsets and crash the driver on draw).
+    glBindBuffer(GL_ARRAY_BUFFER, rn->hudVbo);
+    glEnableVertexAttribArray(static_cast<GLuint>(aPos));
+    glEnableVertexAttribArray(static_cast<GLuint>(aColor));
+    glVertexAttribPointer(static_cast<GLuint>(aPos), 2, GL_FLOAT, GL_FALSE, sizeof(HudVert), reinterpret_cast<void*>(0));
+    glVertexAttribPointer(static_cast<GLuint>(aColor), 4, GL_FLOAT, GL_FALSE, sizeof(HudVert), reinterpret_cast<void*>(offsetof(HudVert, r)));
+
+    float margin = 24.0f;
+    float barW = std::min<float>(320.0f, W * 0.3f);
+    float barH = 18.0f;
+    DrawQuad(rn->hudVbo, margin, margin, margin + barW, margin + barH, 0.15f, 0.15f, 0.15f, 0.8f);
+    float hpFrac = std::clamp(health / maxHealth, 0.0f, 1.0f);
+    DrawQuad(rn->hudVbo, margin + 2, margin + 2, margin + 2 + (barW - 4) * hpFrac, margin + barH - 2,
+             hpFrac > 0.3f ? 0.15f : 0.9f, hpFrac > 0.3f ? 0.85f : 0.15f, 0.2f, 0.95f);
+    DrawQuad(rn->hudVbo, margin, margin + barH + 8, margin + barW, margin + barH * 2 + 8, 0.15f, 0.15f, 0.15f, 0.8f);
+    float shFrac = std::clamp(shield / maxShield, 0.0f, 1.0f);
+    DrawQuad(rn->hudVbo, margin + 2, margin + barH + 10, margin + 2 + (barW - 4) * shFrac, margin + barH * 2 + 6,
+             0.2f, 0.5f, 1.0f, 0.95f);
+    // Weapon pips bottom-center.
+    float cx = W * 0.5f;
+    float weapY = H - 44.0f;
+    float pipW = 34.0f, pipGap = 8.0f;
+    float x0 = cx - (pipW * kWeaponCount + pipGap * (kWeaponCount - 1)) * 0.5f;
+    for (int i = 0; i < kWeaponCount; ++i) {
+        float x = x0 + i * (pipW + pipGap);
+        bool sel = i == (weaponIndex % kWeaponCount);
+        DrawQuad(rn->hudVbo, x, weapY, x + pipW, weapY + 22.0f,
+                 sel ? 1.0f : 0.25f, sel ? 0.7f : 0.25f, sel ? 0.1f : 0.3f, 0.9f);
+    }
+    // Crosshair center.
+    float ch = 14.0f, th = 3.0f;
+    DrawQuad(rn->hudVbo, cx - ch, H * 0.5f - th * 0.5f, cx - 4, H * 0.5f + th * 0.5f, 0.9f, 1.0f, 0.9f, 0.95f);
+    DrawQuad(rn->hudVbo, cx + 4, H * 0.5f - th * 0.5f, cx + ch, H * 0.5f + th * 0.5f, 0.9f, 1.0f, 0.9f, 0.95f);
+    DrawQuad(rn->hudVbo, cx - th * 0.5f, H * 0.5f - ch, cx + th * 0.5f, H * 0.5f - 4, 0.9f, 1.0f, 0.9f, 0.95f);
+    DrawQuad(rn->hudVbo, cx - th * 0.5f, H * 0.5f + 4, cx + th * 0.5f, H * 0.5f + ch, 0.9f, 1.0f, 0.9f, 0.95f);
+    // Score panel top-right background (text glyphs drawn by main HUD text pass).
+    DrawQuad(rn->hudVbo, W - margin - 300.0f, margin, W - margin, margin + 64.0f, 0.05f, 0.05f, 0.08f, 0.65f);
+    // Invuln/buff indicators under health bar.
+    float by = margin + barH * 2 + 20.0f;
+    if (invulnTimer > 0) DrawQuad(rn->hudVbo, margin, by, margin + 60, by + 14, 1.0f, 0.9f, 0.2f, 0.95f);
+    if (rapidFireTimer > 0) DrawQuad(rn->hudVbo, margin + 68, by, margin + 128, by + 14, 0.3f, 1.0f, 0.5f, 0.95f);
+    if (doubleDamageTimer > 0) DrawQuad(rn->hudVbo, margin + 136, by, margin + 196, by + 14, 1.0f, 0.4f, 0.2f, 0.95f);
+
+
+    // ---- Touch controls overlay (PUBG-style): floating left stick,
+    // right-side buttons. Shapes are drawn by many small quads (the HUD
+    // pass has no circle primitive). Colours light up while pressed.
+    {
+        TouchLayout L = ComputeTouchLayout((float)W, (float)H);
+        auto disc = [&](float cx, float cy, float r, float cr, float cg, float cb, float a) {
+            const int seg = 24;
+            for (int i = 0; i < seg; ++i) {
+                float a0 = (float)i / (float)seg * 6.2831853f;
+                float a1 = (float)(i + 1) / (float)seg * 6.2831853f;
+                float mx = cx + std::cos((a0 + a1) * 0.5f) * r * 0.55f;
+                float my = cy - std::sin((a0 + a1) * 0.5f) * r * 0.55f;
+                DrawQuad(rn->hudVbo, cx - std::abs(std::cos(a0)) * r, cy - std::abs(std::sin(a0)) * r,
+                         cx + std::abs(std::cos(a1)) * r, cy + std::abs(std::sin(a1)) * r, cr, cg, cb, a);
+                (void)mx; (void)my;
+            }
+        };
+        // Bounding-box discs read as round buttons at small alpha; the
+        // finger cap below shows the real thumb position.
+        auto button = [&](float cx, float cy, float r, bool pressed, float pr, float pg, float pb) {
+            float a = pressed ? 0.85f : 0.38f;
+            float rr = pressed ? pr : 0.85f, gg = pressed ? pg : 0.85f, bb = pressed ? pb : 0.85f;
+            // Ring: four edge bars + filled disc approximation.
+            DrawQuad(rn->hudVbo, cx - r, cy - r, cx + r, cy + r, rr, gg, bb, a * 0.55f);
+            DrawQuad(rn->hudVbo, cx - r * 0.55f, cy - 3.0f, cx + r * 0.55f, cy + 3.0f, rr, gg, bb, a);
+            DrawQuad(rn->hudVbo, cx - 3.0f, cy - r * 0.55f, cx + 3.0f, cy + r * 0.55f, rr, gg, bb, a);
+            DrawQuad(rn->hudVbo, cx - r * 0.7f, cy - r * 0.7f, cx - r * 0.45f, cy - r * 0.45f, rr, gg, bb, a);
+            DrawQuad(rn->hudVbo, cx + r * 0.45f, cy - r * 0.7f, cx + r * 0.7f, cy - r * 0.45f, rr, gg, bb, a);
+            DrawQuad(rn->hudVbo, cx - r * 0.7f, cy + r * 0.45f, cx - r * 0.45f, cy + r * 0.7f, rr, gg, bb, a);
+            DrawQuad(rn->hudVbo, cx + r * 0.45f, cy + r * 0.45f, cx + r * 0.7f, cy + r * 0.7f, rr, gg, bb, a);
+        };
+        (void)disc;
+        const InputState& in = lastInput_;
+        // Left floating stick: base ring where the thumb landed, knob at
+        // the thumb. Sprint edge glows orange.
+        if (in.stickActive) {
+            float br = L.stickR;
+            DrawQuad(rn->hudVbo, in.stickBaseX - br, in.stickBaseY - br,
+                     in.stickBaseX + br, in.stickBaseY + br, 0.9f, 0.9f, 0.9f, 0.16f);
+            DrawQuad(rn->hudVbo, in.stickBaseX - br, in.stickBaseY - 4, in.stickBaseX + br, in.stickBaseY + 4, 0.9f, 0.9f, 0.9f, 0.35f);
+            DrawQuad(rn->hudVbo, in.stickBaseX - 4, in.stickBaseY - br, in.stickBaseX + 4, in.stickBaseY + br, 0.9f, 0.9f, 0.9f, 0.35f);
+            float kr = br * 0.45f;
+            float kc = in.sprint ? 1.0f : 0.85f;
+            DrawQuad(rn->hudVbo, in.stickKnobX - kr, in.stickKnobY - kr,
+                     in.stickKnobX + kr, in.stickKnobY + kr, kc, in.sprint ? 0.55f : 0.85f, 0.25f, 0.75f);
+        } else {
+            // Idle hint: faint fixed ring at the usual thumb spot.
+            float hx = W * 0.16f, hy = H * 0.72f, hr = L.stickR;
+            DrawQuad(rn->hudVbo, hx - hr, hy - hr, hx + hr, hy + hr, 0.9f, 0.9f, 0.9f, 0.08f);
+            DrawQuad(rn->hudVbo, hx - 30, hy - 3, hx + 30, hy + 3, 0.9f, 0.9f, 0.9f, 0.22f);
+            DrawQuad(rn->hudVbo, hx - 3, hy - 30, hx + 3, hy + 30, 0.9f, 0.9f, 0.9f, 0.22f);
+        }
+        // Right buttons.
+        button(L.fireX, L.fireY, L.fireR, in.firePressed, 1.0f, 0.35f, 0.2f);
+        DrawQuad(rn->hudVbo, L.fireX - L.fireR * 0.45f, L.fireY - 5, L.fireX + L.fireR * 0.45f, L.fireY + 5, 1.0f, 0.6f, 0.4f, 0.9f);
+        button(L.altX, L.altY, L.altR, in.altPressed, 1.0f, 0.75f, 0.25f);
+        DrawQuad(rn->hudVbo, L.altX - L.altR * 0.18f, L.altY - L.altR * 0.5f, L.altX + L.altR * 0.18f, L.altY + L.altR * 0.1f, 1.0f, 0.8f, 0.4f, 0.9f);
+        DrawQuad(rn->hudVbo, L.altX - L.altR * 0.4f, L.altY + L.altR * 0.05f, L.altX + L.altR * 0.4f, L.altY + L.altR * 0.3f, 1.0f, 0.8f, 0.4f, 0.9f);
+        button(L.jumpX, L.jumpY, L.jumpR, in.jumpPressed, 0.4f, 0.9f, 0.5f);
+        DrawQuad(rn->hudVbo, L.jumpX - L.jumpR * 0.5f, L.jumpY - L.jumpR * 0.45f, L.jumpX + L.jumpR * 0.5f, L.jumpY - L.jumpR * 0.2f, 0.6f, 1.0f, 0.7f, 0.9f);
+        button(L.dodgeX, L.dodgeY, L.dodgeR, in.dodgePressed || dodgeActive, 0.5f, 0.8f, 1.0f);
+        DrawQuad(rn->hudVbo, L.dodgeX - L.dodgeR * 0.5f, L.dodgeY - 4, L.dodgeX + L.dodgeR * 0.5f, L.dodgeY + 4, 0.7f, 0.9f, 1.0f, 0.9f);
+        DrawQuad(rn->hudVbo, L.dodgeX - 4, L.dodgeY - L.dodgeR * 0.5f, L.dodgeX + 4, L.dodgeY + L.dodgeR * 0.5f, 0.7f, 0.9f, 1.0f, 0.9f);
+        button(L.autoX, L.autoY, L.autoR, in.autoPressed || autoFireOn, 1.0f, 0.9f, 0.3f);
+        DrawQuad(rn->hudVbo, L.autoX - L.autoR * 0.45f, L.autoY - L.autoR * 0.45f, L.autoX + L.autoR * 0.45f, L.autoY + L.autoR * 0.45f, 1.0f, 0.95f, 0.5f, 0.55f);
+        button(L.pauseX, L.pauseY, L.pauseR, in.pausePressed || paused, 0.95f, 0.95f, 0.95f);
+        DrawQuad(rn->hudVbo, L.pauseX - L.pauseR * 0.45f, L.pauseY - L.pauseR * 0.45f, L.pauseX - L.pauseR * 0.12f, L.pauseY + L.pauseR * 0.45f, 1.0f, 1.0f, 1.0f, 0.95f);
+        DrawQuad(rn->hudVbo, L.pauseX + L.pauseR * 0.12f, L.pauseY - L.pauseR * 0.45f, L.pauseX + L.pauseR * 0.45f, L.pauseY + L.pauseR * 0.45f, 1.0f, 1.0f, 1.0f, 0.95f);
+        button(L.ffX, L.ffY, L.ffR, in.ffPressed, 0.6f, 1.0f, 1.0f);
+        DrawQuad(rn->hudVbo, L.ffX - L.ffR * 0.5f, L.ffY - L.ffR * 0.5f, L.ffX - L.ffR * 0.05f, L.ffY + L.ffR * 0.5f, 0.8f, 1.0f, 1.0f, 0.9f);
+        DrawQuad(rn->hudVbo, L.ffX + L.ffR * 0.08f, L.ffY - L.ffR * 0.5f, L.ffX + L.ffR * 0.55f, L.ffY + L.ffR * 0.5f, 0.8f, 1.0f, 1.0f, 0.9f);
+        button(L.hintX, L.hintY, L.hintR, in.hintPressed || hintShown, 1.0f, 0.95f, 0.4f);
+        DrawQuad(rn->hudVbo, L.hintX - L.hintR * 0.5f, L.hintY - 4, L.hintX + L.hintR * 0.5f, L.hintY + 4, 1.0f, 0.95f, 0.5f, 0.9f);
+        DrawQuad(rn->hudVbo, L.hintX - 4, L.hintY - L.hintR * 0.5f, L.hintX + 4, L.hintY + L.hintR * 0.5f, 1.0f, 0.95f, 0.5f, 0.9f);
+        // Hint arrow to the nearest enemy (screen edge point toward it).
+        if (hintShown) {
+            float bestD = 1e18f; const Enemy* best = nullptr;
+            for (auto& e : enemies_) if (e.alive) {
+                float d = (e.pos - playerPos).Length();
+                if (d < bestD) { bestD = d; best = &e; }
+            }
+            if (best) {
+                float rel = std::atan2(best->pos.y - playerPos.y, best->pos.x - playerPos.x) - playerYaw;
+                float ax = W * 0.5f, ay = H * 0.5f;
+                float tx = ax + std::sin(rel) * 150.0f;
+                float ty = ay + std::cos(rel) * 150.0f;
+                DrawQuad(rn->hudVbo, tx - 10, ty - 10, tx + 10, ty + 10, 1.0f, 0.85f, 0.2f, 0.95f);
+                DrawQuad(rn->hudVbo, ax + std::sin(rel) * 60.0f - 3, ay + std::cos(rel) * 60.0f - 3,
+                         ax + std::sin(rel) * 60.0f + 3, ay + std::cos(rel) * 60.0f + 3, 1.0f, 0.85f, 0.2f, 0.7f);
+            }
+        }
+        if (paused) {
+            DrawQuad(rn->hudVbo, W * 0.5f - 130, H * 0.42f - 26, W * 0.5f + 130, H * 0.42f + 26, 0.05f, 0.05f, 0.1f, 0.8f);
+            DrawQuad(rn->hudVbo, W * 0.5f - 90, H * 0.42f - 4, W * 0.5f - 55, H * 0.42f + 4, 1.0f, 1.0f, 1.0f, 0.95f);
+            DrawQuad(rn->hudVbo, W * 0.5f + 55, H * 0.42f - 4, W * 0.5f + 90, H * 0.42f + 4, 1.0f, 1.0f, 1.0f, 0.95f);
+        }
+    }
+
+    glDisableVertexAttribArray(static_cast<GLuint>(aPos));
+    glDisableVertexAttribArray(static_cast<GLuint>(aColor));
+}
+
+} // namespace xcom

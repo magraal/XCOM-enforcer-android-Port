@@ -1,0 +1,10 @@
+/tmp/xcom_files/
+*.zip
+app/build/
+.gradle/
+local.properties
+*.apk
+
+limrun_out/
+**/.cxx/
+*.log

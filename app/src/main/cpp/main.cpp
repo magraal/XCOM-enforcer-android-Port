@@ -1,0 +1,673 @@
+#include "engine.h"
+
+#include <EGL/egl.h>
+#include <GLES2/gl2.h>
+#include <android/log.h>
+#include <android/native_activity.h>
+#include <android/input.h>
+#include <android/configuration.h>
+#include <android/looper.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <cstring>
+#include <cmath>
+#include <algorithm>
+#include <condition_variable>
+#include <mutex>
+
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "XComEnforcer", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "XComEnforcer", __VA_ARGS__)
+
+using namespace xcom;
+
+namespace {
+
+// Threading model:
+//  - ANativeActivity_onCreate returns immediately on the Java main thread.
+//    That thread keeps its Looper running so NativeActivity delivers window
+//    and input-queue callbacks.
+//  - The uncapped game loop runs on a dedicated render pthread, which owns
+//    the EGL display/surface/context and all GL objects.
+//  - Window create/destroy are handed to the render thread with a mutex and
+//    condition variable; on destroy the main thread waits until the render
+//    thread has released EGL so the framework can destroy the surface safely.
+struct AppState {
+    ANativeActivity* activity = nullptr;
+    ANativeWindow* window = nullptr; // guarded by mu
+    bool windowPending = false;      // guarded by mu
+    bool windowDestroyPending = false;
+    bool windowReleased = false;
+    bool eglOwned = false;
+    bool destroyed = false;
+    int pendingW = 0, pendingH = 0;  // guarded by mu
+    std::atomic<bool> paused{false};
+    bool threadStarted = false;
+    pthread_t thread{};
+
+    Renderer renderer;
+    Game game;
+    bool gameInited = false;
+    std::string assetRoot;
+    std::string logPath;
+
+    std::mutex mu;
+    std::condition_variable cv;
+
+    // Input state shared between the main (input) thread and render thread.
+    std::mutex inputMu;
+    InputState input;
+    int leftStickId = -1;
+    float leftStickX = 0, leftStickY = 0;   // stick base (thumb landing point)
+    float leftStickCurX = 0, leftStickCurY = 0; // current knob position
+    int aimPointerId = -1;
+    float aimLastX = 0, aimLastY = 0;
+    float aimAccumX = 0, aimAccumY = 0; // radians accumulated since last frame
+    bool fireHeld = false;
+    bool altHeld = false;
+    bool jumpHeld = false;
+    bool sprintKeyHeld = false;
+    bool autoFireOpt = false;      // Auto-Fire option state (mirrored in Game)
+    int firePtr = -1, altPtr = -1, jumpPtr = -1, dodgePtr = -1;
+    int autoPtr = -1, pausePtr = -1, ffPtr = -1, hintPtr = -1;
+    bool dodgePulse = false, hintPulse = false, ffPulse = false;
+    bool pausePulse = false, autoTogglePulse = false;
+    int weaponSelectPulse = -1;
+    bool weaponNextPulse = false;
+    bool weaponPrevPulse = false;
+    int touchW = 0, touchH = 0;
+    int pendingTouchW = 0, pendingTouchH = 0;
+};
+
+AppState* gApp = nullptr;
+
+bool FileExists(const std::string& p) {
+    struct stat st {};
+    return ::stat(p.c_str(), &st) == 0;
+}
+
+bool IsAssetRoot(const std::string& p) {
+    // Valid root contains Maps/*.xcm and Textures/*.utx (or System/*.u).
+    std::string maps = p + "/Maps";
+    std::string sys = p + "/System";
+    return FileExists(maps) || FileExists(sys);
+}
+
+// NOTE: this runs on the Java main thread, which is permanently attached to
+// the VM. Never call DetachCurrentThread here: ART aborts with
+// "attempting to detach while still running code".
+std::vector<std::string> AssetCandidates(ANativeActivity* act) {
+    std::vector<std::string> out;
+    JNIEnv* env = nullptr;
+    JavaVM* vm = act->vm;
+    out.push_back("/sdcard/XCOMEnforcer");
+    out.push_back("/sdcard/xcom_enforcer");
+    out.push_back("/sdcard/Android/data/com.xcom.enforcer/files/XCOMEnforcer");
+    out.push_back("/sdcard/Android/data/com.xcom.enforcer/files");
+    out.push_back("/storage/emulated/0/XCOMEnforcer");
+    // App-specific external files dir from JavaVM (best effort).
+    if (vm && vm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
+        jclass actCls = env->FindClass("android/app/NativeActivity");
+        jmethodID getExt = env->GetMethodID(actCls, "getExternalFilesDir", "(Ljava/lang/String;)Ljava/io/File;");
+        if (getExt) {
+            jobject dir = env->CallObjectMethod(act->clazz, getExt, nullptr);
+            if (dir) {
+                jclass fileCls = env->FindClass("java/io/File");
+                jmethodID getPath = env->GetMethodID(fileCls, "getPath", "()Ljava/lang/String;");
+                auto jstr = static_cast<jstring>(env->CallObjectMethod(dir, getPath));
+                if (jstr) {
+                    const char* s = env->GetStringUTFChars(jstr, nullptr);
+                    std::string base(s);
+                    env->ReleaseStringUTFChars(jstr, s);
+                    out.push_back(base + "/XCOMEnforcer");
+                    out.push_back(base);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+std::string ResolveAssetRoot(ANativeActivity* act) {
+    for (auto& c : AssetCandidates(act)) {
+        if (IsAssetRoot(c)) {
+            Logger::Inst().Log("main", "asset root found: " + c);
+            return c;
+        }
+    }
+    Logger::Inst().Log("main", "no asset root found; picker required");
+    return "";
+}
+
+// Called with inputMu held.
+void ProcessTouchLocked(AppState* app, int action, int pointerId, float x, float y) {
+    int W = app->touchW > 0 ? app->touchW : 1080;
+    int H = app->touchH > 0 ? app->touchH : 1920;
+    TouchLayout L = ComputeTouchLayout((float)W, (float)H);
+    auto inCircle = [](float px, float py, float cx, float cy, float r) {
+        float dx = px - cx, dy = py - cy;
+        return dx * dx + dy * dy <= (r * 1.25f) * (r * 1.25f);
+    };
+    bool down = (action == AMOTION_EVENT_ACTION_DOWN || action == AMOTION_EVENT_ACTION_POINTER_DOWN);
+    bool up = (action == AMOTION_EVENT_ACTION_UP || action == AMOTION_EVENT_ACTION_POINTER_UP ||
+               action == AMOTION_EVENT_ACTION_CANCEL);
+    bool cancel = (action == AMOTION_EVENT_ACTION_CANCEL);
+
+    if (down) {
+        // Buttons first (right half / top-right). A finger on a button
+        // never starts an aim drag.
+        if (inCircle(x, y, L.pauseX, L.pauseY, L.pauseR)) { app->pausePtr = pointerId; app->pausePulse = true; return; }
+        if (inCircle(x, y, L.ffX, L.ffY, L.ffR)) { app->ffPtr = pointerId; app->ffPulse = true; return; }
+        if (inCircle(x, y, L.hintX, L.hintY, L.hintR)) { app->hintPtr = pointerId; app->hintPulse = true; return; }
+        if (inCircle(x, y, L.fireX, L.fireY, L.fireR)) { app->firePtr = pointerId; app->fireHeld = true; return; }
+        if (inCircle(x, y, L.jumpX, L.jumpY, L.jumpR)) { app->jumpPtr = pointerId; app->jumpHeld = true; return; }
+        if (inCircle(x, y, L.altX, L.altY, L.altR)) { app->altPtr = pointerId; app->altHeld = true; return; }
+        if (inCircle(x, y, L.dodgeX, L.dodgeY, L.dodgeR)) { app->dodgePtr = pointerId; app->dodgePulse = true; return; }
+        if (inCircle(x, y, L.autoX, L.autoY, L.autoR)) {
+            app->autoPtr = pointerId;
+            app->autoFireOpt = !app->autoFireOpt;
+            app->autoTogglePulse = true;
+            return;
+        }
+        // Weapon pips bottom-center (same geometry as the HUD draw).
+        {
+            float pipW = 34.0f, pipGap = 8.0f, weapY = H - 44.0f;
+            float x0 = W * 0.5f - (pipW * 5 + pipGap * 4) * 0.5f;
+            if (y >= weapY - 14.0f && y <= weapY + 36.0f) {
+                for (int i = 0; i < 5; ++i) {
+                    float px0 = x0 + i * (pipW + pipGap);
+                    if (x >= px0 - 6.0f && x <= px0 + pipW + 6.0f) { app->weaponSelectPulse = i; return; }
+                }
+            }
+        }
+        if (x < W * 0.5f) {
+            // Floating stick: base appears where the left thumb lands.
+            if (app->leftStickId == -1) {
+                app->leftStickId = pointerId;
+                app->leftStickX = x; app->leftStickY = y;
+                app->leftStickCurX = x; app->leftStickCurY = y;
+            }
+        } else {
+            if (app->aimPointerId == -1) {
+                app->aimPointerId = pointerId;
+                app->aimLastX = x; app->aimLastY = y;
+            }
+        }
+        return;
+    }
+    if (up) {
+        if (cancel || pointerId == app->leftStickId) {
+            app->leftStickId = -1; app->input.moveX = 0; app->input.moveY = 0; app->input.sprint = false;
+        }
+        if (cancel || pointerId == app->aimPointerId) app->aimPointerId = -1;
+        if (cancel || pointerId == app->firePtr) { app->firePtr = -1; app->fireHeld = false; }
+        if (cancel || pointerId == app->altPtr) { app->altPtr = -1; app->altHeld = false; }
+        if (cancel || pointerId == app->jumpPtr) { app->jumpPtr = -1; app->jumpHeld = false; }
+        if (cancel || pointerId == app->dodgePtr) app->dodgePtr = -1;
+        if (cancel || pointerId == app->autoPtr) app->autoPtr = -1;
+        if (cancel || pointerId == app->pausePtr) app->pausePtr = -1;
+        if (cancel || pointerId == app->ffPtr) app->ffPtr = -1;
+        if (cancel || pointerId == app->hintPtr) app->hintPtr = -1;
+        if (cancel) { app->fireHeld = false; app->altHeld = false; app->jumpHeld = false; }
+        return;
+    }
+    if (action == AMOTION_EVENT_ACTION_MOVE) {
+        if (pointerId == app->leftStickId) {
+            float dx = x - app->leftStickX;
+            float dy = y - app->leftStickY;
+            float r = L.stickR;
+            float len = std::sqrt(dx * dx + dy * dy);
+            float clen = len > r ? r : len;
+            float kx = len > 1e-4f ? dx / len * clen : 0.0f;
+            float ky = len > 1e-4f ? dy / len * clen : 0.0f;
+            app->leftStickCurX = app->leftStickX + kx;
+            app->leftStickCurY = app->leftStickY + ky;
+            float mag = len / r;
+            if (mag > 1.0f) mag = 1.0f;
+            // Dead zone, then rescale so full deflection still reaches 1.
+            float m2 = mag < 0.12f ? 0.0f : (mag - 0.12f) / 0.88f;
+            if (len > 1e-4f) {
+                app->input.moveX = dx / len * m2;
+                app->input.moveY = -dy / len * m2;
+            } else {
+                app->input.moveX = 0; app->input.moveY = 0;
+            }
+            // Sprint at the outer edge of the stick travel.
+            app->input.sprint = len >= r * 0.92f;
+        } else if (pointerId == app->aimPointerId) {
+            float dx = x - app->aimLastX;
+            float dy = y - app->aimLastY;
+            app->aimLastX = x; app->aimLastY = y;
+            const float kAimRadPerPx = 0.0032f;
+            app->aimAccumX += dx * kAimRadPerPx;
+            app->aimAccumY += dy * kAimRadPerPx;
+        }
+    }
+}
+
+InputState SnapshotInput(AppState* app) {
+    std::lock_guard<std::mutex> lk(app->inputMu);
+    InputState in = app->input;
+    in.aimX = app->aimAccumX;
+    in.aimY = app->aimAccumY;
+    app->aimAccumX = 0;
+    app->aimAccumY = 0;
+    in.fire = app->fireHeld;
+    in.altFire = app->altHeld;
+    in.special = app->altHeld;
+    in.jump = app->jumpHeld;
+    in.dodge = app->dodgePulse;
+    in.hint = app->hintPulse;
+    in.fastForward = app->ffPulse;
+    in.pauseToggle = app->pausePulse;
+    in.autoFireToggle = app->autoTogglePulse;
+    in.autoFire = app->autoFireOpt;
+    app->dodgePulse = false; app->hintPulse = false; app->ffPulse = false;
+    app->pausePulse = false; app->autoTogglePulse = false;
+    in.weaponNext = app->weaponNextPulse;
+    in.weaponPrev = app->weaponPrevPulse;
+    in.weaponSelect = app->weaponSelectPulse;
+    app->weaponNextPulse = false;
+    app->weaponPrevPulse = false;
+    app->weaponSelectPulse = -1;
+    if (app->sprintKeyHeld) in.sprint = true;
+    // Visual state for the on-screen controls.
+    in.stickActive = app->leftStickId != -1;
+    in.stickBaseX = app->leftStickX; in.stickBaseY = app->leftStickY;
+    in.stickKnobX = app->leftStickCurX; in.stickKnobY = app->leftStickCurY;
+    in.firePressed = app->fireHeld;
+    in.altPressed = app->altHeld;
+    in.jumpPressed = app->jumpHeld;
+    in.dodgePressed = app->dodgePtr != -1;
+    in.hintPressed = app->hintPtr != -1;
+    in.ffPressed = app->ffPtr != -1;
+    in.pausePressed = app->pausePtr != -1;
+    in.autoPressed = app->autoPtr != -1;
+    return in;
+}
+
+void* RenderThreadMain(void* arg) {
+    AppState* app = static_cast<AppState*>(arg);
+    auto prev = std::chrono::steady_clock::now();
+    double fpsLogAccum = 0;
+    bool eglReady = false;
+
+    for (;;) {
+        // ---- Window lifecycle (all EGL teardown/setup stays on this thread).
+        {
+            std::unique_lock<std::mutex> lk(app->mu);
+            if (!app->windowPending && !app->windowDestroyPending && !app->destroyed) {
+                app->cv.wait_for(lk, std::chrono::milliseconds(50));
+            }
+            bool destroyed = app->destroyed;
+            if (app->windowDestroyPending || destroyed) {
+                app->windowDestroyPending = false;
+                if (!eglReady && !app->eglOwned) {
+                    app->windowReleased = true;
+                    app->cv.notify_all();
+                    if (destroyed) break;
+                    continue;
+                }
+                lk.unlock();
+                app->renderer.Shutdown();
+                eglReady = false;
+                lk.lock();
+                app->eglOwned = false;
+                app->windowReleased = true;
+                app->cv.notify_all();
+                if (destroyed) break;
+                continue;
+            }
+            if (app->windowPending) {
+                ANativeWindow* win = app->window;
+                int w = app->pendingW, h = app->pendingH;
+                app->windowPending = false;
+                lk.unlock();
+                Logger::Inst().Log("main", "render thread creating EGL for window " +
+                                   std::to_string(w) + "x" + std::to_string(h));
+                if (win && app->renderer.Init(win)) {
+                    eglReady = true;
+                    app->renderer.Resize(w, h);
+                    {
+                        std::lock_guard<std::mutex> il(app->inputMu);
+                        app->touchW = w;
+                        app->touchH = h;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk2(app->mu);
+                        app->eglOwned = true;
+                    }
+                    if (!app->gameInited && !app->assetRoot.empty()) {
+                        app->gameInited = app->game.Init(app->assetRoot);
+                        if (!app->gameInited) {
+                            Logger::Inst().Log("main", "game init failed: " + app->game.FailureReason());
+                        }
+                    }
+                } else {
+                    Logger::Inst().Log("main", "renderer init failed");
+                }
+                prev = std::chrono::steady_clock::now();
+                continue;
+            }
+        }
+        if (!eglReady) continue;
+
+        // ---- Apply pending resize (main thread only stores the request).
+        int newW = 0, newH = 0, oldW = 0, oldH = 0;
+        {
+            std::lock_guard<std::mutex> il(app->inputMu);
+            newW = app->pendingTouchW; newH = app->pendingTouchH;
+            oldW = app->touchW; oldH = app->touchH;
+            if (newW > 0 && newH > 0 && (newW != oldW || newH != oldH)) {
+                app->touchW = newW; app->touchH = newH;
+            } else {
+                newW = 0;
+            }
+        }
+        if (newW > 0) app->renderer.Resize(newW, newH);
+
+        if (app->paused.load()) {
+            prev = std::chrono::steady_clock::now();
+            std::unique_lock<std::mutex> lk(app->mu);
+            if (!app->windowPending && !app->windowDestroyPending && !app->destroyed) {
+                app->cv.wait_for(lk, std::chrono::milliseconds(30));
+            }
+            continue;
+        }
+
+        auto now = std::chrono::steady_clock::now();
+        double dtD = std::chrono::duration<double>(now - prev).count();
+        prev = now;
+        if (dtD > 0.05) dtD = 0.05;
+        if (dtD < 0) dtD = 0;
+        float dt = static_cast<float>(dtD);
+
+        InputState input = SnapshotInput(app);
+        if (app->gameInited) {
+            app->game.Update(dt, input);
+            app->game.Render(app->renderer);
+        } else {
+            glClearColor(0.02f, 0.03f, 0.06f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        }
+        // Present exactly once per frame (interval 0 = uncapped).
+        xcom::XCom_SwapBuffers(app->renderer);
+
+        fpsLogAccum += dtD;
+        if (fpsLogAccum >= 5.0) {
+            fpsLogAccum = 0;
+            Logger::Inst().Log("fps", "uncapped fps=" + std::to_string(app->renderer.Fps()));
+        }
+    }
+    return nullptr;
+}
+
+void OnNativeWindowCreated(ANativeActivity* activity, ANativeWindow* window) {
+    (void)activity;
+    AppState* app = gApp;
+    if (!app || !window) return;
+    int w = ANativeWindow_getWidth(window);
+    int h = ANativeWindow_getHeight(window);
+    Logger::Inst().Log("main", "onNativeWindowCreated " + std::to_string(w) + "x" + std::to_string(h));
+    {
+        std::lock_guard<std::mutex> lk(app->mu);
+        app->window = window;
+        app->pendingW = w;
+        app->pendingH = h;
+        app->windowPending = true;
+        app->windowReleased = false;
+    }
+    {
+        std::lock_guard<std::mutex> il(app->inputMu);
+        app->pendingTouchW = w;
+        app->pendingTouchH = h;
+        app->touchW = w;
+        app->touchH = h;
+    }
+    app->cv.notify_all();
+}
+
+void OnNativeWindowDestroyed(ANativeActivity* activity, ANativeWindow* window) {
+    (void)activity; (void)window;
+    AppState* app = gApp;
+    if (!app) return;
+    Logger::Inst().Log("main", "onNativeWindowDestroyed");
+    std::unique_lock<std::mutex> lk(app->mu);
+    app->window = nullptr;
+    app->windowPending = false;
+    if (!app->threadStarted || !app->eglOwned) {
+        lk.unlock();
+        app->cv.notify_all();
+        return;
+    }
+    app->windowDestroyPending = true;
+    app->windowReleased = false;
+    app->cv.notify_all();
+    app->cv.wait(lk, [&] { return app->windowReleased || app->destroyed; });
+}
+
+void OnNativeWindowResized(ANativeActivity* activity, ANativeWindow* window) {
+    (void)activity;
+    AppState* app = gApp;
+    if (!app || !window) return;
+    int w = ANativeWindow_getWidth(window);
+    int h = ANativeWindow_getHeight(window);
+    std::lock_guard<std::mutex> il(app->inputMu);
+    app->pendingTouchW = w;
+    app->pendingTouchH = h;
+    app->cv.notify_all();
+}
+
+void OnNativeWindowRedrawNeeded(ANativeActivity* activity, ANativeWindow* window) {
+    (void)activity; (void)window;
+}
+
+int32_t OnInputEvent(ANativeActivity* activity, AInputEvent* event) {
+    (void)activity;
+    AppState* app = gApp;
+    if (!app) return 0;
+    int32_t type = AInputEvent_getType(event);
+    if (type == AINPUT_EVENT_TYPE_MOTION) {
+        int32_t action = AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
+        size_t pointerCount = AMotionEvent_getPointerCount(event);
+        std::lock_guard<std::mutex> il(app->inputMu);
+        for (size_t i = 0; i < pointerCount; ++i) {
+            int32_t pid = AMotionEvent_getPointerId(event, i);
+            float x = AMotionEvent_getX(event, i);
+            float y = AMotionEvent_getY(event, i);
+            int32_t act = action;
+            if (action == AMOTION_EVENT_ACTION_POINTER_DOWN ||
+                action == AMOTION_EVENT_ACTION_POINTER_UP) {
+                int idx = (AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK)
+                          >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
+                if (static_cast<int>(i) != idx && act != AMOTION_EVENT_ACTION_MOVE) continue;
+            }
+            if (act == AMOTION_EVENT_ACTION_MOVE) {
+                ProcessTouchLocked(app, AMOTION_EVENT_ACTION_MOVE, pid, x, y);
+            } else {
+                ProcessTouchLocked(app, act, pid, x, y);
+            }
+        }
+        return 1;
+    }
+    if (type == AINPUT_EVENT_TYPE_KEY) {
+        int32_t code = AKeyEvent_getKeyCode(event);
+        int32_t act = AKeyEvent_getAction(event);
+        bool down = act == AKEY_EVENT_ACTION_DOWN;
+        std::lock_guard<std::mutex> il(app->inputMu);
+        if (code == AKEYCODE_BUTTON_A || code == AKEYCODE_SPACE) app->jumpHeld = down;
+        if (code == AKEYCODE_BUTTON_R1) app->fireHeld = down;
+        if (code == AKEYCODE_BUTTON_L1) app->altHeld = down;
+        if (code == AKEYCODE_BUTTON_THUMBL || code == AKEYCODE_SHIFT_LEFT) app->sprintKeyHeld = down;
+        if (down && code == AKEYCODE_BUTTON_X) app->weaponNextPulse = true;
+        if (down && code == AKEYCODE_BUTTON_Y) app->weaponPrevPulse = true;
+        if (down && code == AKEYCODE_BUTTON_B) app->dodgePulse = true;
+        if (down && (code == AKEYCODE_BUTTON_SELECT || code == AKEYCODE_ESCAPE)) app->pausePulse = true;
+        if (down && code == AKEYCODE_BUTTON_START) app->pausePulse = true;
+        if (down && code == AKEYCODE_H) app->hintPulse = true;
+        if (down && code == AKEYCODE_F) app->ffPulse = true;
+        if (down && code == AKEYCODE_TAB) { app->autoFireOpt = !app->autoFireOpt; app->autoTogglePulse = true; }
+        if (down && code >= AKEYCODE_1 && code <= AKEYCODE_5) app->weaponSelectPulse = code - AKEYCODE_1;
+        if (down && code == AKEYCODE_P) app->pausePulse = true;
+        return 1;
+    }
+    return 0;
+}
+
+void OnStart(ANativeActivity* activity) {
+    (void)activity;
+    if (gApp) gApp->paused.store(false);
+}
+void OnResume(ANativeActivity* activity) {
+    (void)activity;
+    if (gApp) { gApp->paused.store(false); gApp->cv.notify_all(); }
+}
+void OnPause(ANativeActivity* activity) {
+    (void)activity;
+    if (gApp) gApp->paused.store(true);
+}
+void OnStop(ANativeActivity* activity) {
+    (void)activity;
+    if (gApp) gApp->paused.store(true);
+}
+void OnDestroy(ANativeActivity* activity) {
+    (void)activity;
+    AppState* app = gApp;
+    if (!app) return;
+    Logger::Inst().Log("main", "onDestroy");
+    {
+        std::lock_guard<std::mutex> lk(app->mu);
+        app->destroyed = true;
+    }
+    app->cv.notify_all();
+    if (app->threadStarted) {
+        pthread_join(app->thread, nullptr);
+        app->threadStarted = false;
+    }
+    app->game.Shutdown();
+    app->renderer.Shutdown();
+    Logger::Inst().Log("main", "onDestroy complete");
+}
+void OnContentRectChanged(ANativeActivity* activity, const ARect* rect) {
+    (void)activity; (void)rect;
+}
+void OnConfigurationChanged(ANativeActivity* activity) {
+    (void)activity;
+}
+void OnLowMemory(ANativeActivity* activity) {
+    (void)activity;
+    Logger::Inst().Log("main", "onLowMemory");
+}
+void OnWindowFocusChanged(ANativeActivity* activity, int focused) {
+    (void)activity;
+    Logger::Inst().Log("main", focused ? "window focus gained" : "window focus lost");
+}
+// AInputQueue looper callback: forwards each AInputEvent to OnInputEvent.
+// Runs on the Java main thread's Looper.
+static int InputQueueCallback(int fd, int events, void* data) {
+    (void)fd; (void)events;
+    auto* queue = static_cast<AInputQueue*>(data);
+    AInputEvent* event = nullptr;
+    while (AInputQueue_getEvent(queue, &event) >= 0) {
+        if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION ||
+            AInputEvent_getType(event) == AINPUT_EVENT_TYPE_KEY) {
+            OnInputEvent(nullptr, event);
+        }
+        AInputQueue_finishEvent(queue, event, 0);
+    }
+    return 1;
+}
+
+void OnInputQueueCreated(ANativeActivity* activity, AInputQueue* queue) {
+    (void)activity;
+    if (queue) {
+        AInputQueue_attachLooper(queue, ALooper_forThread(), 0, InputQueueCallback, queue);
+    }
+}
+void OnInputQueueDestroyed(ANativeActivity* activity, AInputQueue* queue) {
+    (void)activity; (void)queue;
+}
+
+} // namespace
+
+extern "C" void ANativeActivity_onCreate(ANativeActivity* activity, void* savedState, size_t savedStateSize) {
+    (void)savedState; (void)savedStateSize;
+    ANativeActivityCallbacks* cb = activity->callbacks;
+    cb->onStart = OnStart;
+    cb->onResume = OnResume;
+    cb->onPause = OnPause;
+    cb->onStop = OnStop;
+    cb->onDestroy = OnDestroy;
+    cb->onWindowFocusChanged = OnWindowFocusChanged;
+    cb->onNativeWindowCreated = OnNativeWindowCreated;
+    cb->onNativeWindowResized = OnNativeWindowResized;
+    cb->onNativeWindowRedrawNeeded = OnNativeWindowRedrawNeeded;
+    cb->onNativeWindowDestroyed = OnNativeWindowDestroyed;
+    cb->onConfigurationChanged = OnConfigurationChanged;
+    cb->onLowMemory = OnLowMemory;
+    cb->onInputQueueCreated = OnInputQueueCreated;
+    cb->onInputQueueDestroyed = OnInputQueueDestroyed;
+    cb->onContentRectChanged = OnContentRectChanged;
+
+    auto* app = new AppState();
+    app->activity = activity;
+    gApp = app;
+
+    // Log path: external files dir / crash_log.txt (fallback: known path).
+    {
+        std::string dir = "/sdcard/Android/data/com.xcom.enforcer/files";
+        JNIEnv* env = nullptr;
+        JavaVM* vm = activity->vm;
+        if (vm && vm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
+            jclass actCls = env->FindClass("android/app/NativeActivity");
+            jmethodID getExt = env->GetMethodID(actCls, "getExternalFilesDir", "(Ljava/lang/String;)Ljava/io/File;");
+            if (getExt) {
+                jobject fdir = env->CallObjectMethod(activity->clazz, getExt, nullptr);
+                if (fdir) {
+                    jclass fileCls = env->FindClass("java/io/File");
+                    jmethodID getPath = env->GetMethodID(fileCls, "getPath", "()Ljava/lang/String;");
+                    auto jstr = static_cast<jstring>(env->CallObjectMethod(fdir, getPath));
+                    if (jstr) {
+                        const char* s = env->GetStringUTFChars(jstr, nullptr);
+                        dir = s;
+                        env->ReleaseStringUTFChars(jstr, s);
+                    }
+                }
+            }
+        }
+        app->logPath = dir + "/crash_log.txt";
+        Logger::Inst().Init(app->logPath);
+    }
+
+    // ABI + memory diagnostics.
+    {
+#if defined(__aarch64__)
+        const char* abi = "arm64-v8a";
+#elif defined(__arm__)
+        const char* abi = "armeabi-v7a";
+#elif defined(__x86_64__)
+        const char* abi = "x86_64";
+#elif defined(__i386__)
+        const char* abi = "x86";
+#else
+        const char* abi = "unknown";
+#endif
+        Logger::Inst().Log("main", std::string("ABI=") + abi + " sizeof(void*)=" +
+                                     std::to_string(sizeof(void*)) +
+                                     " sizeof(size_t)=" + std::to_string(sizeof(size_t)));
+    }
+
+    // Preferred refresh-rate mode is requested from MainActivity.java via
+    // WindowManager.LayoutParams.preferredDisplayModeId.
+
+    // Asset root: auto-detect (Limrun/ADB pushed files bypass picker).
+    app->assetRoot = ResolveAssetRoot(activity);
+
+    // Start the uncapped render/game loop on its own thread and return so the
+    // Java main thread can deliver window/input callbacks.
+    if (pthread_create(&app->thread, nullptr, RenderThreadMain, app) == 0) {
+        app->threadStarted = true;
+    } else {
+        Logger::Inst().Log("main", "failed to start render thread");
+    }
+}
