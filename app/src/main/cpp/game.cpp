@@ -501,7 +501,19 @@ void Renderer::DrawStatusScreen(const std::string& title, const std::string& lin
     float scale = std::max(2.0f, panelW / 320.0f);
     float tx = px + 36.0f;
     DrawText(rn->hudVbo, tx, py + 30.0f, scale, title, 1.0f, 1.0f, 1.0f, 1.0f);
-    DrawText(rn->hudVbo, tx, py + 30.0f + 9.0f * scale, scale * 0.72f, line, 0.75f, 0.88f, 1.0f, 0.95f);
+    float lineScale = scale * 0.72f;
+    float lineY = py + 30.0f + 9.0f * scale;
+    std::string cur;
+    for (size_t i = 0; i <= line.size(); ++i) {
+        if (i == line.size() || line[i] == '\n') {
+            DrawText(rn->hudVbo, tx, lineY, lineScale, cur, 0.75f, 0.88f, 1.0f, 0.95f);
+            lineY += 8.0f * lineScale;
+            cur.clear();
+        } else {
+            cur.push_back(line[i]);
+        }
+    }
+
     float barX = px + 36.0f, barY = py + panelH - 64.0f;
     float barW = panelW - 72.0f, barH = 20.0f;
     DrawQuad(rn->hudVbo, barX, barY, barX + barW, barY + barH, 0.10f, 0.14f, 0.24f, 1.0f);
@@ -590,6 +602,43 @@ void Game::ReportProgress(const std::string& msg) {
     }
 }
 
+namespace {
+bool IsDirPath(const std::string& p) {
+    struct stat st {};
+    return ::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+void CollectMapFiles(const std::string& root, int depth, std::vector<std::string>& out) {
+    if (depth < 0 || !IsDirPath(root)) return;
+    std::vector<std::string> entries;
+    if (!ListDir(root, entries)) return;
+    for (auto& n : entries) {
+        std::string full = JoinPath(root, n);
+        if (IsDirPath(full)) {
+            CollectMapFiles(full, depth - 1, out);
+        } else {
+            std::string low = LowerAscii(n);
+            if (EndsWith(low, ".xcm") || EndsWith(low, ".unr"))
+                out.push_back(full);
+        }
+    }
+}
+void CollectPackageFiles(const std::string& root, int depth, std::vector<std::string>& out) {
+    if (depth < 0 || !IsDirPath(root)) return;
+    std::vector<std::string> entries;
+    if (!ListDir(root, entries)) return;
+    for (auto& n : entries) {
+        std::string full = JoinPath(root, n);
+        if (IsDirPath(full)) {
+            CollectPackageFiles(full, depth - 1, out);
+        } else {
+            std::string low = LowerAscii(n);
+            if (EndsWith(low, ".utx") || EndsWith(low, ".u"))
+                out.push_back(full);
+        }
+    }
+}
+} // namespace
+
 bool Game::Init(const std::string& assetRoot) {
     failed_.clear();
     assetRoot_ = assetRoot;
@@ -597,26 +646,17 @@ bool Game::Init(const std::string& assetRoot) {
     Logger::Inst().Log("game", "Init assetRoot=" + assetRoot_);
     IndexTextures();
 
-    std::vector<std::string> mapsDir;
-    std::string mapsPath = JoinPath(assetRoot_, "Maps");
-    ReportProgress("Looking in Maps folder");
-    if (!ListDir(mapsPath, mapsDir)) {
-        failed_ = "Maps folder not found at " + mapsPath;
-        ReportProgress("No game files found");
-        Logger::Inst().Log("game", failed_);
-        return false;
-    }
-    for (auto& n : mapsDir) {
-        std::string low = LowerAscii(n);
-        if (EndsWith(low, ".xcm") || EndsWith(low, ".unr")) mapFiles_.push_back(JoinPath(mapsPath, n));
-    }
-    std::sort(mapFiles_.begin(), mapFiles_.end());
+    std::vector<std::string> foundMaps;
+    CollectMapFiles(assetRoot_, 8, foundMaps);
+    std::sort(foundMaps.begin(), foundMaps.end());
+    mapFiles_ = foundMaps;
     if (mapFiles_.empty()) {
-        failed_ = "No .xcm maps found in Maps folder";
-        ReportProgress("No game files found");
+        failed_ = "No .xcm/.unr maps found under " + assetRoot_;
+        ReportProgress(failed_ + "\nChecked root: " + assetRoot_);
         Logger::Inst().Log("game", failed_);
         return false;
     }
+    ReportProgress("Found " + std::to_string(mapFiles_.size()) + " map(s)");
     // Prefer the map named by XCOM_MAP env/property override if present
     // (adb shell setprop debug.xcom.map Map03), else Map01.
     mapIndex_ = 0;
@@ -662,24 +702,20 @@ void Game::Shutdown() {
 }
 
 void Game::IndexTextures() {
-    // Texture packages (.utx) live in the Textures folder. Code packages
-    // (.u) live in the System folder and hold some Texture exports too:
-    // Editor.u has BkgndHi, UWindow.u has BlackTexture, XInventory.u has
-    // Continue_Power. Index both folders so those textures load.
-    const char* subdirs[] = {"Textures", "System"};
-    for (const char* sub : subdirs) {
-        std::string dir = JoinPath(assetRoot_, sub);
-        std::vector<std::string> files;
-        if (!ListDir(dir, files)) continue;
-        for (auto& n : files) {
-            std::string low = LowerAscii(n);
-            if (EndsWith(low, ".utx") || EndsWith(low, ".u")) {
-                std::string key;
-                size_t dot = low.find_last_of('.');
-                if (dot != std::string::npos) key = low.substr(0, dot);
-                if (!key.empty() && textureFileIndex_.find(key) == textureFileIndex_.end())
-                    textureFileIndex_[key] = JoinPath(dir, n);
-            }
+    // Search the whole asset root recursively so texture/code packages are
+    // found no matter which folder nesting the archive uses.
+    std::vector<std::string> files;
+    CollectPackageFiles(assetRoot_, 8, files);
+    std::sort(files.begin(), files.end());
+    for (auto& full : files) {
+        std::string n = full.substr(full.find_last_of("/\\") + 1);
+        std::string low = LowerAscii(n);
+        if (EndsWith(low, ".utx") || EndsWith(low, ".u")) {
+            std::string key;
+            size_t dot = low.find_last_of('.');
+            if (dot != std::string::npos) key = low.substr(0, dot);
+            if (!key.empty() && textureFileIndex_.find(key) == textureFileIndex_.end())
+                textureFileIndex_[key] = full;
         }
     }
     Logger::Inst().Log("game", "indexed " + std::to_string(textureFileIndex_.size()) + " texture packages");

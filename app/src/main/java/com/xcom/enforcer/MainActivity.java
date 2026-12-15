@@ -2,26 +2,23 @@ package com.xcom.enforcer;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.DocumentsContract;
+import android.view.MotionEvent;
 import android.view.WindowManager;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 
-/**
- * Thin NativeActivity host (the game itself is fully native C++17).
- *
- * Responsibilities kept in Java because they need framework APIs:
- *  - Preferred display refresh rate = device maximum (uncapped FPS).
- *  - SAF folder picker on first launch when no valid game files were
- *    auto-detected in /sdcard/XCOMEnforcer or app external storage.
- *  - Autodetection that bypasses the picker entirely for Limrun/ADB
- *    pushed installs (valid Maps/System folders already present).
- */
+/** Thin NativeActivity host (the game itself is fully native C++17). */
 public class MainActivity extends android.app.NativeActivity {
 
     private static final int REQ_SAF_FOLDER = 4242;
+    private volatile boolean safPickerOpen = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -30,6 +27,16 @@ public class MainActivity extends android.app.NativeActivity {
         if (!hasValidGameFiles()) {
             launchSafPicker();
         }
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (!hasValidGameFiles() && !safPickerOpen && ev.getAction() == MotionEvent.ACTION_DOWN) {
+            safPickerOpen = true;
+            launchSafPicker();
+            return true;
+        }
+        return super.dispatchTouchEvent(ev);
     }
 
     /** Request the highest supported refresh rate (120Hz/144Hz+). */
@@ -47,14 +54,11 @@ public class MainActivity extends android.app.NativeActivity {
                 }
             }
             if (bestId >= 0) {
-                // Public API (23+): request the highest refresh rate mode via
-                // window layout params.
                 WindowManager.LayoutParams lp = getWindow().getAttributes();
                 lp.preferredDisplayModeId = bestId;
                 getWindow().setAttributes(lp);
             }
         } catch (Exception ignored) {
-            // Older devices: EGL swap interval 0 still keeps FPS uncapped.
         }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }
@@ -64,6 +68,8 @@ public class MainActivity extends android.app.NativeActivity {
         String[] candidates = new String[] {
             "/sdcard/XCOMEnforcer",
             "/sdcard/xcom_enforcer",
+            "/sdcard/Download",
+            "/sdcard/Downloads",
             "/sdcard/Android/data/com.xcom.enforcer/files/XCOMEnforcer",
             "/sdcard/Android/data/com.xcom.enforcer/files",
             ext != null ? ext.getPath() : null,
@@ -72,10 +78,25 @@ public class MainActivity extends android.app.NativeActivity {
         for (String c : candidates) {
             if (c == null) continue;
             File root = new File(c);
-            File maps = new File(root, "Maps");
+            if (hasMapFiles(root, 6)) return true;
+            // Also accept a folder that contains System/Texture data even if
+            // maps are nested deeper than the quick scan.
             File system = new File(root, "System");
-            if (maps.isDirectory() || system.isDirectory()) {
-                return true;
+            if (system.isDirectory()) return true;
+        }
+        return false;
+    }
+
+    private boolean hasMapFiles(File root, int depth) {
+        if (root == null || !root.isDirectory() || depth < 0) return false;
+        File[] files = root.listFiles();
+        if (files == null) return false;
+        for (File f : files) {
+            if (f.isDirectory()) {
+                if (hasMapFiles(f, depth - 1)) return true;
+            } else {
+                String name = f.getName().toLowerCase();
+                if (name.endsWith(".xcm") || name.endsWith(".unr")) return true;
             }
         }
         return false;
@@ -89,14 +110,14 @@ public class MainActivity extends android.app.NativeActivity {
                     | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
             startActivityForResult(intent, REQ_SAF_FOLDER);
         } catch (Exception ignored) {
-            // No picker available (e.g. headless Limrun): native layer
-            // will keep retrying autodetection on next launch.
+            safPickerOpen = false;
         }
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        safPickerOpen = false;
         if (requestCode == REQ_SAF_FOLDER && resultCode == Activity.RESULT_OK && data != null) {
             Uri treeUri = data.getData();
             if (treeUri != null) {
@@ -106,21 +127,71 @@ public class MainActivity extends android.app.NativeActivity {
                             Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
                 } catch (Exception ignored) {
                 }
-                // Persist a hint file so the user knows where files were
-                // picked from; native autodetection covers common paths.
                 try {
                     File ext = getExternalFilesDir(null);
                     if (ext != null) {
+                        File dest = new File(ext, "XCOMEnforcer");
+                        dest.mkdirs();
                         File hint = new File(ext, "saf_tree_uri.txt");
                         java.io.FileWriter w = new java.io.FileWriter(hint);
                         w.write(treeUri.toString());
                         w.close();
+                        new Thread(() -> {
+                            try {
+                                copyTree(treeUri, dest);
+                            } catch (Exception ignored) {
+                            }
+                            runOnUiThread(() -> recreate());
+                        }).start();
+                        return;
                     }
                 } catch (Exception ignored) {
                 }
-                // Restart so native layer re-runs autodetection.
                 recreate();
             }
+        }
+    }
+
+    private void copyTree(Uri treeUri, File destDir) {
+        destDir.mkdirs();
+        copyChildren(treeUri, DocumentsContract.getTreeDocumentId(treeUri), destDir, treeUri);
+    }
+
+    private void copyChildren(Uri treeUri, String parentDocId, File destDir, Uri rootTreeUri) {
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        Cursor c = getContentResolver().query(childrenUri,
+                new String[] {
+                        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                        DocumentsContract.Document.COLUMN_MIME_TYPE
+                }, null, null, null);
+        if (c == null) return;
+        while (c.moveToNext()) {
+            String docId = c.getString(0);
+            String name = c.getString(1);
+            String mime = c.getString(2);
+            if (name == null) name = "file";
+            Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+            if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                File sub = new File(destDir, name);
+                sub.mkdirs();
+                copyChildren(treeUri, docId, sub, rootTreeUri);
+            } else {
+                copyFile(docUri, new File(destDir, name));
+            }
+        }
+        c.close();
+    }
+
+    private void copyFile(Uri src, File dest) {
+        try (InputStream in = getContentResolver().openInputStream(src);
+             OutputStream out = new FileOutputStream(dest)) {
+            byte[] buf = new byte[8192];
+            int n;
+            while (in != null && (n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+        } catch (Exception ignored) {
         }
     }
 

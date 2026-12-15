@@ -8,6 +8,7 @@
 #include <android/configuration.h>
 #include <android/looper.h>
 #include <sys/stat.h>
+#include <dirent.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <cstring>
@@ -100,11 +101,57 @@ bool FileExists(const std::string& p) {
     return ::stat(p.c_str(), &st) == 0;
 }
 
-bool IsAssetRoot(const std::string& p) {
-    // Valid root contains Maps/*.xcm and Textures/*.utx (or System/*.u).
-    std::string maps = p + "/Maps";
-    std::string sys = p + "/System";
-    return FileExists(maps) || FileExists(sys);
+std::string LowerAscii(std::string s) {
+    for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return s;
+}
+std::string JoinPath(const std::string& a, const std::string& b) {
+    if (a.empty()) return b;
+    if (a.back() == '/') return a + b;
+    return a + "/" + b;
+}
+bool EndsWith(const std::string& s, const std::string& suf) {
+    return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+}
+
+
+bool IsDir(const std::string& p) {
+    struct stat st {};
+    return ::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+bool ListDirMain(const std::string& path, std::vector<std::string>& out) {
+    DIR* d = opendir(path.c_str());
+    if (!d) return false;
+    while (auto* e = readdir(d)) {
+        if (e->d_name[0] == '.') continue;
+        out.emplace_back(e->d_name);
+    }
+    closedir(d);
+    return true;
+}
+bool HasMapFiles(const std::string& dir) {
+    std::vector<std::string> entries;
+    if (!ListDirMain(dir, entries)) return false;
+    for (auto& n : entries) {
+        std::string low = LowerAscii(n);
+        if (EndsWith(low, ".xcm") || EndsWith(low, ".unr")) return true;
+    }
+    return false;
+}
+bool IsAssetRoot2(const std::string& p) {
+    if (!IsDir(p)) return false;
+    if (IsDir(p + "/Maps") && HasMapFiles(p + "/Maps")) return true;
+    if (IsDir(p + "/System")) return true;
+    if (HasMapFiles(p)) return true;
+    return false;
+}
+int ScoreAssetRoot(const std::string& p) {
+    int s = 0;
+    if (IsDir(p + "/Maps") && HasMapFiles(p + "/Maps")) s += 4;
+    if (IsDir(p + "/Textures")) s += 2;
+    if (IsDir(p + "/System")) s += 2;
+    if (HasMapFiles(p)) s += 1;
+    return s;
 }
 
 // NOTE: this runs on the Java main thread, which is permanently attached to
@@ -119,6 +166,8 @@ std::vector<std::string> AssetCandidates(ANativeActivity* act) {
     out.push_back("/sdcard/Android/data/com.xcom.enforcer/files/XCOMEnforcer");
     out.push_back("/sdcard/Android/data/com.xcom.enforcer/files");
     out.push_back("/storage/emulated/0/XCOMEnforcer");
+    out.push_back("/sdcard/Download");
+    out.push_back("/sdcard/Downloads");
     // App-specific external files dir from JavaVM (best effort).
     if (vm && vm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
         jclass actCls = env->FindClass("android/app/NativeActivity");
@@ -142,14 +191,51 @@ std::vector<std::string> AssetCandidates(ANativeActivity* act) {
     return out;
 }
 
-std::string ResolveAssetRoot(ANativeActivity* act) {
-    for (auto& c : AssetCandidates(act)) {
-        Logger::Inst().Log("main", "checking asset path: " + c);
-        if (IsAssetRoot(c)) {
+std::string ResolveAssetRoot(ANativeActivity* act, std::string* searchLog) {
+    std::string log;
+    std::vector<std::string> candidates = AssetCandidates(act);
+    // Prefer an exact, valid root first.
+    for (auto& c : candidates) {
+        log += "checked: " + c + "\n";
+        if (IsAssetRoot2(c)) {
+            log += "FOUND ROOT: " + c + "\n";
+            if (searchLog) *searchLog = log;
             Logger::Inst().Log("main", "asset root found: " + c);
             return c;
         }
     }
+    // Then search a few levels deep for nested game folders.
+    std::string best;
+    int bestScore = -1;
+    for (auto& c : candidates) {
+        if (!IsDir(c)) continue;
+        std::vector<std::pair<std::string,int>> q;
+        q.push_back({c, 0});
+        while (!q.empty()) {
+            auto cur = q.back(); q.pop_back();
+            if (IsAssetRoot2(cur.first)) {
+                int sc = ScoreAssetRoot(cur.first);
+                if (sc > bestScore) { best = cur.first; bestScore = sc; }
+            }
+            if (cur.second < 4) {
+                std::vector<std::string> subs;
+                if (ListDirMain(cur.first, subs)) {
+                    for (auto& n : subs) {
+                        std::string full = JoinPath(cur.first, n);
+                        if (IsDir(full)) q.push_back({full, cur.second + 1});
+                    }
+                }
+            }
+        }
+    }
+    if (!best.empty()) {
+        log += "FOUND ROOT: " + best + "\n";
+        if (searchLog) *searchLog = log;
+        Logger::Inst().Log("main", "asset root found: " + best);
+        return best;
+    }
+    log += "no asset root found\n";
+    if (searchLog) *searchLog = log;
     Logger::Inst().Log("main", "no asset root found; expected /sdcard/XCOMEnforcer with Maps, Textures, Sounds, System");
     return "";
 }
@@ -784,9 +870,10 @@ extern "C" void ANativeActivity_onCreate(ANativeActivity* activity, void* savedS
     // Asset root: auto-detect (Limrun/ADB pushed files bypass picker).
     // Synchronous stat checks only; heavy file parsing runs later on the
     // loading thread while the render thread shows the status screen.
-    app->assetRoot = ResolveAssetRoot(activity);
+    std::string assetSearchLog;
+    app->assetRoot = ResolveAssetRoot(activity, &assetSearchLog);
     if (app->assetRoot.empty())
-        SetStatusLine(app, "No game files found - place in /sdcard/XCOMEnforcer");
+        SetStatusLine(app, "No game files found.\n" + assetSearchLog + "Put files in /sdcard/XCOMEnforcer");
     else
         SetStatusLine(app, "Searching for X-COM Enforcer files");
 
