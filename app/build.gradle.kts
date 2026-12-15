@@ -10,15 +10,13 @@ android {
         applicationId = "com.xcom.enforcer"
         minSdk = 23
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 3
+        versionName = "1.2"
 
         // Universal build: 32-bit phone, 64-bit phone, emulator/cloud.
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86_64")
         }
-        versionCode = 2
-        versionName = "1.1"
         externalNativeBuild {
             cmake {
                 cppFlags += listOf("-std=c++17")

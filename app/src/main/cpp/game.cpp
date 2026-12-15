@@ -442,10 +442,15 @@ const Glyph kGlyphs[] = {
     {{"#   #", " # # ", "  #  ", "  #  ", "  #  ", "  #  ", "  #  "}},
     {{"#####", "    #", "   # ", "  #  ", " #   ", "#    ", "#####"}},
 };
+static const Glyph kGlyphHyphen = {{"     ", "     ", "     ", " ### ", "     ", "     ", "     "}};
+static const Glyph kGlyphSlash = {{"    #", "   # ", "  #  ", " #   ", "#    ", "     ", "     "}};
+
 const Glyph* GlyphFor(char c) {
     if (c >= '0' && c <= '9') return &kGlyphs[c - '0'];
     if (c >= 'A' && c <= 'Z') return &kGlyphs[10 + (c - 'A')];
     if (c >= 'a' && c <= 'z') return &kGlyphs[10 + (c - 'a')];
+    if (c == '-') return &kGlyphHyphen;
+    if (c == '/') return &kGlyphSlash;
     return nullptr;
 }
 void DrawText(GLuint vbo, float x, float yTop, float scale, const std::string& text,
@@ -1801,6 +1806,11 @@ void Game::Render(Renderer& renderer) {
     if (!rn) return;
     int W = rn->width, H = rn->height;
     if (W <= 0 || H <= 0) return;
+    if (!rn->worldProgram) {
+        // Show a readable error screen instead of a black frame.
+        renderer.DrawStatusScreen("X-COM ENFORCER", "World shader failed to link", -1.0f);
+        return;
+    }
     glViewport(0, 0, W, H);
     glDisable(GL_DEPTH_TEST);
     glClearColor(0.04f, 0.05f, 0.09f, 1.0f);
