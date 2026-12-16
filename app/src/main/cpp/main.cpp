@@ -225,7 +225,7 @@ std::vector<std::string> AssetCandidates(ANativeActivity* act) {
                 jmethodID getPath = env->GetMethodID(fileCls, "getPath", "()Ljava/lang/String;");
                 auto jstr = static_cast<jstring>(env->CallObjectMethod(dir, getPath));
                 if (jstr) {
-                    const char* s = env->GetStringUTFChars(jstr, s);
+                    const char* s = env->GetStringUTFChars(jstr, nullptr);
                     std::string base(s);
                     env->ReleaseStringUTFChars(jstr, s);
                     out.push_back(base + "/XCOMEnforcer");
@@ -559,7 +559,6 @@ void* RenderThreadMain(void* arg) {
                 lk.unlock();
                 app->renderer.Shutdown();
                 eglReady = false;
-                lk.unlock(); // wait for lock
                 lk.lock();
                 app->eglOwned = false;
                 app->windowReleased = true;
