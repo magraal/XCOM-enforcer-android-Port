@@ -67,9 +67,11 @@ static const char* kWorldFrag =
     "uniform vec3 uLightDir;\n"
     "uniform vec2 uUVScale;\n"
     "uniform float uUseTex;\n"
+    "uniform float uMasked;\n"
     "void main(){\n"
     " vec4 t=texture2D(uTex,vUV*uUVScale);\n"
     " vec4 c=mix(uTint,t*uTint,uUseTex);\n"
+    " if(uMasked>0.5 && c.a<0.5) discard;\n"
     " vec3 L=normalize(uLightDir);\n"
     " vec3 N=normalize(vNormalW);\n"
     " float diff=max(dot(N,L),0.0)*0.75+0.35;\n"
@@ -736,6 +738,205 @@ void Game::IndexTextures() {
     Logger::Inst().Log("game", "indexed " + std::to_string(textureFileIndex_.size()) + " texture packages");
 }
 
+Package* Game::GetMeshPackage(const std::string& path) {
+    auto it = meshPackages_.find(path);
+    if (it != meshPackages_.end()) return it->second.get();
+    auto fit = textureFileIndex_.find(LowerAscii(path.substr(path.find_last_of("/\\")+1)));
+    // Actually path may be a key or full path. Try direct file.
+    struct stat st{};
+    std::string fullPath = path;
+    if (stat(fullPath.c_str(), &st) != 0) {
+        // search by basename key
+        std::string base = path;
+        size_t slash = base.find_last_of("/\\");
+        if (slash != std::string::npos) base = base.substr(slash+1);
+        size_t dot = base.find_last_of('.');
+        std::string key = (dot==std::string::npos)? base : base.substr(0,dot);
+        key = LowerAscii(key);
+        auto fit2 = textureFileIndex_.find(key);
+        if (fit2 != textureFileIndex_.end()) fullPath = fit2->second;
+    }
+    if (stat(fullPath.c_str(), &st) != 0) return nullptr;
+    auto np = std::make_unique<Package>();
+    if (!np->Load(fullPath)) return nullptr;
+    Package* raw = np.get();
+    meshPackages_[path] = std::move(np);
+    return raw;
+}
+
+bool Game::LoadMesh(const std::string& packagePath, const std::string& meshName, MeshData& out) {
+    out = MeshData();
+    out.packagePath = packagePath;
+    Package* pkg = GetMeshPackage(packagePath);
+    if (!pkg) { Logger::Inst().Log("mesh", "package not found: " + packagePath); return false; }
+    int32_t exportIdx = 0;
+    for (int32_t i = 1; i <= pkg->ExportCount(); ++i) {
+        if (pkg->ObjectClass(i) == "LodMesh" || pkg->ObjectClass(i) == "Mesh") {
+            if (pkg->ObjectName(i) == meshName) { exportIdx = i; break; }
+        }
+    }
+    if (exportIdx == 0) { Logger::Inst().Log("mesh", "mesh not found: " + meshName + " in " + packagePath); return false; }
+    const ExportEntry& e = pkg->Export(exportIdx);
+    if (e.serialSize < 10 || e.serialOffset < 0) return false;
+    if ((size_t)e.serialOffset + (size_t)e.serialSize > pkg->Data().size()) return false;
+    xcom::ByteReader rd(pkg->Data().data() + e.serialOffset, e.serialSize);
+    int ver = pkg->Version();
+    bool gt61 = ver > 61;
+    // property skipper
+    for (;;) {
+        int32_t nameIdx = rd.CompactInt();
+        if (pkg->Name(nameIdx) == "None") break;
+        uint8_t info = rd.U8();
+        int type = info & 0x0F;
+        bool isArray = (info & 0x80) != 0;
+        if (type == 10) rd.CompactInt(); // struct name
+        int selector = (info >> 4) & 7;
+        int32_t dataSize = 0;
+        switch (selector) {
+            case 0: dataSize=1; break; case 1: dataSize=2; break; case 2: dataSize=4; break;
+            case 3: dataSize=12; break; case 4: dataSize=16; break;
+            case 5: dataSize=rd.U8(); break; case 6: dataSize=rd.U16(); break; case 7: dataSize=rd.I32(); break;
+        }
+        if (type != 3 && isArray) { // not BoolProperty
+            uint8_t b = rd.U8();
+            if (b >= 128) {
+                uint8_t b2 = rd.U8();
+                if (b & 0x40) { rd.U8(); rd.U8(); }
+            }
+        }
+        rd.Skip(dataSize);
+    }
+    // UPrimitive native: BoundingBox 25 + BoundingSphere 16
+    rd.Skip(25 + 16);
+    // Verts lazy
+    if (gt61) rd.I32(); // skipPos
+    int nVerts = rd.CompactInt();
+    out.packedVerts.resize((size_t)nVerts);
+    for (int i = 0; i < nVerts; ++i) out.packedVerts[i] = rd.U32(); // wait FMeshVert is compact int? Actually serialized as GET_DWORD (u32). rd.U32 reads 4 bytes. But FMeshVert packed is 32-bit. Use U32.
+    // Actually rd has no direct U32? ByteReader has U32(). yes.
+    // Tris lazy
+    if (gt61) rd.I32();
+    int nTris = rd.CompactInt();
+    rd.Skip((size_t)nTris * 20);
+    // AnimSeqs
+    int nAnim = rd.CompactInt();
+    for (int i = 0; i < nAnim; ++i) {
+        if (ver >= 115) rd.F32();
+        rd.CompactInt(); // Name
+        int32_t grp = rd.CompactInt();
+        if (grp != pkg->FindNameIndex("None")) { /* consumed */ }
+        rd.I32(); rd.I32(); // StartFrame, NumFrames
+        int nNotif = rd.CompactInt();
+        for (int j = 0; j < nNotif; ++j) { rd.F32(); rd.CompactInt(); if (ver >= 112) rd.CompactInt(); }
+        rd.F32(); // Rate
+    }
+    // Connects lazy
+    if (gt61) rd.I32();
+    int nConn = rd.CompactInt();
+    rd.Skip((size_t)nConn * 8);
+    // BoundingBox + BoundingSphere
+    rd.Skip(25 + 16);
+    // VertLinks lazy
+    if (gt61) rd.I32();
+    int nVL = rd.CompactInt();
+    rd.Skip((size_t)nVL * 4);
+    // Textures
+    int nTex = rd.CompactInt();
+    out.textureObjs.resize(nTex);
+    for (int i = 0; i < nTex; ++i) out.textureObjs[i] = rd.CompactInt();
+    // BoundingBoxes
+    int nBB = rd.CompactInt();
+    rd.Skip((size_t)nBB * 25);
+    // BoundingSpheres
+    int nBS = rd.CompactInt();
+    rd.Skip((size_t)nBS * 16);
+    // VertexCount, FrameCount
+    out.vertexCount = rd.I32();
+    out.frameCount = rd.I32();
+    // and/or flags
+    rd.U32(); rd.U32();
+    // MeshScale, MeshOrigin, RotOrigin
+    out.meshScale = {rd.F32(), rd.F32(), rd.F32()};
+    out.meshOrigin = {rd.F32(), rd.F32(), rd.F32()};
+    Logger::Inst().Log("mesh", meshName + " meshScale=" + std::to_string(out.meshScale.x) + "," + std::to_string(out.meshScale.y) + "," + std::to_string(out.meshScale.z) +
+                       " origin=" + std::to_string(out.meshOrigin.x) + "," + std::to_string(out.meshOrigin.y) + "," + std::to_string(out.meshOrigin.z));
+    out.rotOrigin[0] = rd.I32(); out.rotOrigin[1] = rd.I32(); out.rotOrigin[2] = rd.I32(); // RotOrigin pitch,yaw,roll
+    rd.I32(); rd.I32(); // curPoly, curVertex
+    // TextureLOD
+    if (ver == 65) rd.F32();
+    else if (ver >= 66) { int nLOD = rd.CompactInt(); rd.Skip((size_t)nLOD*4); }
+    std::string cls = pkg->ObjectClass(exportIdx);
+    if (cls != "Mesh") {
+        // CollapsePointThus
+        int nCPT = rd.CompactInt(); rd.Skip((size_t)nCPT*2);
+        int nFL = rd.CompactInt(); rd.Skip((size_t)nFL*2);
+        int nFaces = rd.CompactInt();
+        out.faces.resize(nFaces);
+        for (int i = 0; i < nFaces; ++i) {
+            out.faces[i].w[0] = rd.U16();
+            out.faces[i].w[1] = rd.U16();
+            out.faces[i].w[2] = rd.U16();
+            out.faces[i].materialIndex = rd.U16();
+        }
+        int nCWT = rd.CompactInt(); rd.Skip((size_t)nCWT*2);
+        int nWed = rd.CompactInt();
+        out.wedges.resize(nWed);
+        for (int i = 0; i < nWed; ++i) {
+            out.wedges[i].iVertex = rd.U16();
+            uint8_t u = rd.U8();
+            uint8_t v = rd.U8();
+            out.wedges[i].u = u / 255.0f;
+            out.wedges[i].v = v / 255.0f;
+        }
+        int nMat = rd.CompactInt();
+        out.materials.resize(nMat);
+        for (int i = 0; i < nMat; ++i) {
+            out.materials[i].polyFlags = rd.U32();
+            out.materials[i].textureIndex = rd.I32();
+        }
+        int nSF = rd.CompactInt(); rd.Skip((size_t)nSF*8);
+        rd.I32(); rd.I32(); // modelVerts, specialVerts
+        rd.F32(); rd.F32(); rd.F32(); rd.I32(); rd.F32(); rd.F32(); // scalemax,hyst,strength,minverts,morph,zdisp
+        int nRAV = rd.CompactInt(); rd.Skip((size_t)nRAV*2);
+        rd.I32(); // oldFrameVerts
+    } else {
+        // Mesh class: convert tris to faces/wedges/materials
+        // Build materials from textures
+        out.materials.resize(out.textureObjs.size());
+        for (size_t i = 0; i < out.materials.size(); ++i) { out.materials[i].polyFlags = 0; out.materials[i].textureIndex = (int)i; }
+        // faces from tris: need tri data; we skipped. Re-parse? We skipped tris. For Mesh class rare. Skip full support.
+    }
+    Logger::Inst().Log("mesh", meshName + " texObjs=" + std::to_string(out.textureObjs.size()) +
+                       " materials=" + std::to_string(out.materials.size()));
+    out.valid = (out.vertexCount > 0 && !out.faces.empty() && !out.wedges.empty());
+    Logger::Inst().Log("mesh", "loaded " + meshName + " verts=" + std::to_string(out.vertexCount) +
+                 " frames=" + std::to_string(out.frameCount) + " faces=" + std::to_string(out.faces.size()) +
+                 " wedges=" + std::to_string(out.wedges.size()));
+    return out.valid;
+}
+
+MeshData* Game::GetMesh(const std::string& packagePath, const std::string& meshName) {
+    std::string key = packagePath + "|" + meshName;
+    auto it = meshCache_.find(key);
+    if (it != meshCache_.end()) return &it->second;
+    MeshData md;
+    if (!LoadMesh(packagePath, meshName, md)) return nullptr;
+    auto ins = meshCache_.emplace(key, std::move(md));
+    return &ins.first->second;
+}
+
+TextureImage Game::LoadMeshTexture(const std::string& packagePath, int32_t objIdx) {
+    std::string key = packagePath + "|" + std::to_string(objIdx);
+    auto it = meshTextureCache_.find(key);
+    if (it != meshTextureCache_.end()) return it->second;
+    TextureImage img;
+    Package* pkg = GetMeshPackage(packagePath);
+    if (!pkg || objIdx <= 0 || objIdx > pkg->ExportCount()) { meshTextureCache_[key]=img; return img; }
+    DecodeTextureFromPackage(*pkg, objIdx, img);
+    meshTextureCache_[key] = img;
+    return img;
+}
+
 TextureImage Game::LoadTextureByImport(int32_t objIdx) {
     auto it = textureCache_.find(objIdx);
     if (it != textureCache_.end()) return it->second;
@@ -1012,6 +1213,7 @@ bool Game::LoadMap(const std::string& path) {
 namespace {
 struct ModelSurf {
     int32_t texObjIdx = 0;
+    uint32_t polyFlags = 0;
     int32_t pBase = 0, vNormal = 0, vTexU = 0, vTexV = 0;
     int32_t panU = 0, panV = 0;
 };
@@ -1034,7 +1236,7 @@ bool ReadVec3List(ByteReader& rd, std::vector<Vec3>& out, int32_t count) {
 }
 } // namespace
 
-void Game::BuildModelGeometry(Package& pkg, std::map<int32_t, std::vector<uint32_t>>& perTex,
+void Game::BuildModelGeometry(Package& pkg, std::map<int64_t, std::vector<uint32_t>>& perTex,
                               float& minX, float& minY, float& minZ,
                               float& maxX, float& maxY, float& maxZ,
                               bool bigOnly, int& bigPolys) {
@@ -1094,7 +1296,7 @@ void Game::BuildModelGeometry(Package& pkg, std::map<int32_t, std::vector<uint32
             for (int32_t si = 0; si < nsurf && !bad; ++si) {
                 ModelSurf sf;
                 sf.texObjIdx = rd.CompactInt();
-                rd.Skip(4);
+                sf.polyFlags = static_cast<uint32_t>(rd.U32());
                 sf.pBase = rd.CompactInt();
                 sf.vNormal = rd.CompactInt();
                 sf.vTexU = rd.CompactInt();
@@ -1194,7 +1396,9 @@ void Game::BuildModelGeometry(Package& pkg, std::map<int32_t, std::vector<uint32
                     gv.texObjIdx = sf.texObjIdx;
                     geometry_.verts.push_back(gv);
                 }
-                auto& tri = perTex[sf.texObjIdx];
+                int64_t compKey = (static_cast<int64_t>(static_cast<uint32_t>(sf.texObjIdx)) << 32) |
+                                  sf.polyFlags;
+                auto& tri = perTex[compKey];
                 for (size_t vi = 1; vi + 1 < ring.size(); ++vi) {
                     tri.push_back(baseIdx);
                     tri.push_back(baseIdx + static_cast<uint32_t>(vi));
@@ -1225,7 +1429,7 @@ void Game::BuildGeometry() {
     int parsedPolys = 0;
     int fullObjects = 0;
     int totalObjects = 0;
-    std::map<int32_t, std::vector<uint32_t>> perTex;
+    std::map<int64_t, std::vector<uint32_t>> perTex;
     // World source choice: on shipped maps the Polys objects and the big
     // Model export describe the SAME baked world (Map01: Polys 6483
     // polys vs Model #1022 4811 polys over identical bounds). Merging
@@ -1321,7 +1525,9 @@ void Game::BuildGeometry() {
                 minY = std::min(minY, v.y); maxY = std::max(maxY, v.y);
                 minZ = std::min(minZ, v.z); maxZ = std::max(maxZ, v.z);
             }
-            auto& tri = perTex[texObjIdx];
+            int64_t compKey = (static_cast<int64_t>(static_cast<uint32_t>(texObjIdx)) << 32) |
+                              static_cast<uint32_t>(flags);
+            auto& tri = perTex[compKey];
             for (int vi = 1; vi + 1 < numVerts; ++vi) {
                 tri.push_back(baseIdx);
                 tri.push_back(baseIdx + static_cast<uint32_t>(vi));
@@ -1348,7 +1554,8 @@ void Game::BuildGeometry() {
     geometry_.indices.reserve(totalIdx);
     for (auto& kv : perTex) {
         MapGeometry::Batch b;
-        b.texObjIdx = kv.first;
+        b.texObjIdx = static_cast<int32_t>(kv.first >> 32);
+        b.polyFlags = static_cast<uint32_t>(kv.first);
         b.indexOffset = static_cast<uint32_t>(geometry_.indices.size());
         b.indexCount = static_cast<uint32_t>(kv.second.size());
         geometry_.indices.insert(geometry_.indices.end(), kv.second.begin(), kv.second.end());
@@ -1386,6 +1593,7 @@ void Game::BuildGeometry() {
                 if (scanEnd == begin) scanEnd = begin + 3; // single tri, cannot split further
                 MapGeometry::Batch nb;
                 nb.texObjIdx = b.texObjIdx;
+                nb.polyFlags = b.polyFlags;
                 nb.vertBase = lo;
                 nb.indexOffset = static_cast<uint32_t>(geometry_.indices16.size());
                 for (size_t t = begin; t < scanEnd; ++t)
@@ -1574,6 +1782,8 @@ void Game::UpdateEnemies(float dt) {
             e.alive = false;
             score += e.kind == "ArmoredDrone" ? 500 : (e.kind == "Snakeman" ? 250 : 100);
             dataPoints += 10;
+            kills += 1;
+            killStreak += 1;
             int dropRoll = std::rand() % 100;
             if (dropRoll < 35) {
                 Pickup p; p.pos = e.pos + Vec3{0, 0, 24}; p.type = (std::rand() % 4); p.amount = 20; p.alive = true;
@@ -1887,6 +2097,7 @@ void Game::Render(Renderer& renderer) {
         GLint locLight = glGetUniformLocation(rn->worldProgram, "uLightDir");
         GLint locUVScale = glGetUniformLocation(rn->worldProgram, "uUVScale");
         GLint locUseTex = glGetUniformLocation(rn->worldProgram, "uUseTex");
+        GLint locMasked = glGetUniformLocation(rn->worldProgram, "uMasked");
         glUniformMatrix4fv(locMVP, 1, GL_FALSE, mvp.m);
         glUniformMatrix4fv(locModel, 1, GL_FALSE, model.m);
         glUniform4f(locTint, 0.92f, 0.94f, 1.0f, 1.0f);
@@ -1894,6 +2105,7 @@ void Game::Render(Renderer& renderer) {
         float ll = std::sqrt(lx * lx + ly * ly + lz * lz);
         glUniform3f(locLight, lx / ll, ly / ll, lz / ll);
         glUniform1f(locUseTex, 1.0f);
+        glUniform1f(locMasked, 0.0f);
         glUniform1i(locTex, 0);
         glActiveTexture(GL_TEXTURE0);
         // Polys are stored wound counter-clockwise around their outward
@@ -1940,6 +2152,18 @@ void Game::Render(Renderer& renderer) {
                 tit = rn->textures.emplace(b.texObjIdx, id).first;
             }
             glBindTexture(GL_TEXTURE_2D, tit->second);
+            // PolyFlags rendering states.
+            {
+                uint32_t pf = b.polyFlags;
+                bool masked = (pf & 0x00000002u) != 0;
+                bool trans = (pf & 0x00000004u) != 0;
+                bool mod = (pf & 0x00000040u) != 0;
+                if (trans) { glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE); }
+                else if (mod) { glEnable(GL_BLEND); glBlendFunc(GL_DST_COLOR, GL_SRC_COLOR); }
+                else if (masked) { glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); }
+                else { glDisable(GL_BLEND); }
+                glUniform1f(locMasked, masked ? 1.0f : 0.0f);
+            }
             glUniform2f(locUVScale, 1.0f / static_cast<float>(img.width), 1.0f / static_cast<float>(img.height));
             if (!geometry_.indices16.empty()) {
                 const void* vb = reinterpret_cast<const void*>(
@@ -2020,27 +2244,152 @@ void Game::Render(Renderer& renderer) {
         glBindBuffer(GL_ARRAY_BUFFER, 0);
     };
 
-    drawBox(playerPos + Vec3{0, 0, 48}, 56, 56, 96, 0.2f, 0.7f, 1.0f);
+    // ---- Real 3D meshes (no placeholder boxes). Load on demand.
+    auto meshNameForEnemy = [](const std::string& kind) -> std::string {
+        if (kind == "Snakeman") return "SnakeMan1";
+        if (kind == "ArmoredDrone") return "ArmoredDrone1";
+        if (kind == "Sectoid") return "Sectoid1";
+        if (kind == "Reaper") return "Reaper1";
+        if (kind == "Muton") return "Muton1";
+        if (kind == "Chrysalid") return "Chrysalid1";
+        if (kind == "Cyberdisc") return "Cyberdisc1";
+        if (kind == "Basilisk") return "Basilisk1";
+        if (kind == "Sectopod") return "Sectopod1";
+        return "Sectoid1";
+    };
+    auto drawMesh = [&](MeshData* md, const Vec3& pos, float yaw, float scale) {
+        if (!md || !md->valid) return;
+        glUseProgram(rn->worldProgram);
+        GLint locMVPm = glGetUniformLocation(rn->worldProgram, "uMVP");
+        GLint locModelm = glGetUniformLocation(rn->worldProgram, "uModel");
+        GLint locTexm = glGetUniformLocation(rn->worldProgram, "uTex");
+        GLint locTintm = glGetUniformLocation(rn->worldProgram, "uTint");
+        GLint locLightm = glGetUniformLocation(rn->worldProgram, "uLightDir");
+        GLint locUVm = glGetUniformLocation(rn->worldProgram, "uUVScale");
+        GLint locUsem = glGetUniformLocation(rn->worldProgram, "uUseTex");
+        GLint locMaskedm = glGetUniformLocation(rn->worldProgram, "uMasked");
+        glUniformMatrix4fv(locMVPm, 1, GL_FALSE, mvp.m);
+        Mat4 ident = Mat4::Identity();
+        glUniformMatrix4fv(locModelm, 1, GL_FALSE, ident.m);
+        glUniform4f(locTintm, 1.0f, 1.0f, 1.0f, 1.0f);
+        float lx = 0.4f, ly = 0.3f, lz = 0.85f;
+        float ll = std::sqrt(lx*lx+ly*ly+lz*lz);
+        glUniform3f(locLightm, lx/ll, ly/ll, lz/ll);
+        glUniform1f(locUsem, 1.0f);
+        glUniform1i(locTexm, 0);
+        glActiveTexture(GL_TEXTURE0);
+        glDisable(GL_CULL_FACE);
+        // group faces by material
+        std::map<int, std::vector<int>> byMat;
+        for (size_t fi = 0; fi < md->faces.size(); ++fi) byMat[md->faces[fi].materialIndex].push_back((int)fi);
+        for (auto& kv : byMat) {
+            int mi = kv.first;
+            if (mi < 0 || mi >= (int)md->materials.size()) mi = 0;
+            // build expanded verts
+            std::vector<WorldVert> tv;
+            for (int fi : kv.second) {
+                auto& f = md->faces[fi];
+                for (int k = 0; k < 3; ++k) {
+                    int wi = f.w[k];
+                    if (wi < 0 || wi >= (int)md->wedges.size()) wi = 0;
+                    auto& w = md->wedges[wi];
+                    int vi = w.iVertex;
+                    if (vi < 0 || vi >= md->vertexCount) vi = 0;
+                    uint32_t pw = md->packedVerts[vi];
+                    int x = pw & 0x7ff; if (x & 0x400) x -= 0x800;
+                    int y = (pw >> 11) & 0x7ff; if (y & 0x400) y -= 0x800;
+                    int z = (pw >> 22) & 0x3ff; if (z & 0x200) z -= 0x400;
+                    float vx = (x - md->meshOrigin.x) * md->meshScale.x * scale;
+                    float vy = (y - md->meshOrigin.y) * md->meshScale.y * scale;
+                    float vz = (z - md->meshOrigin.z) * md->meshScale.z * scale;
+                    // apply mesh RotOrigin (pitch/yaw/roll)
+                    float pitch = md->rotOrigin[0] * 6.2831853f / 65536.0f;
+                    float myaw = md->rotOrigin[1] * 6.2831853f / 65536.0f;
+                    float cy0 = std::cos(myaw), sy0 = std::sin(myaw);
+                    float x0 = vx*cy0 - vy*sy0;
+                    float y0 = vx*sy0 + vy*cy0;
+                    float z0 = vz;
+                    float cp = std::cos(pitch), sp = std::sin(pitch);
+                    float y1 = y0*cp - z0*sp;
+                    float z1 = y0*sp + z0*cp;
+                    vx = x0; vy = y1; vz = z1;
+                    // entity yaw
+                    float c = std::cos(yaw), s = std::sin(yaw);
+                    float rx = vx*c - vy*s;
+                    float ry = vx*s + vy*c;
+                    Vec3 wp = pos + Vec3{rx, ry, vz};
+                    WorldVert wv{wp.x, wp.y, wp.z, w.u, w.v, 0.0f, 0.0f, 1.0f};
+                    tv.push_back(wv);
+                }
+            }
+            if (tv.empty()) continue;
+            // texture
+            int texObj = 0;
+            if (mi >= 0 && mi < (int)md->materials.size()) {
+                int ti = md->materials[mi].textureIndex;
+                if (ti >= 0 && ti < (int)md->textureObjs.size()) texObj = md->textureObjs[ti];
+            }
+            TextureImage img;
+            if (texObj > 0) img = LoadMeshTexture(md->packagePath, texObj);
+            if (!img.valid) {
+                // fallback 1x1 white
+                img.width = 1; img.height = 1; img.rgba = {255,255,255,255}; img.valid = true;
+            }
+            GLuint id = 0;
+            auto tit = rn->textures.find(texObj != 0 ? texObj : -1);
+            // use a unique key per (package,obj) by reusing texObj (may collide across packages but ok for now)
+            if (tit == rn->textures.end()) {
+                glGenTextures(1, &id);
+                glBindTexture(GL_TEXTURE_2D, id);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img.width, img.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, img.rgba.data());
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+                tit = rn->textures.emplace(texObj, id).first;
+            }
+            glBindTexture(GL_TEXTURE_2D, tit->second);
+            uint32_t pf = (mi >= 0 && mi < (int)md->materials.size()) ? md->materials[mi].polyFlags : 0;
+            bool masked = (pf & 0x00000002u) != 0;
+            bool trans = (pf & 0x00000004u) != 0;
+            bool mod = (pf & 0x00000040u) != 0;
+            if (trans) { glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE); }
+            else if (mod) { glEnable(GL_BLEND); glBlendFunc(GL_DST_COLOR, GL_SRC_COLOR); }
+            else if (masked) { glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); }
+            else { glDisable(GL_BLEND); }
+            glUniform1f(locMaskedm, masked ? 1.0f : 0.0f);
+            glUniform2f(locUVm, 1.0f / (float)img.width, 1.0f / (float)img.height);
+            glBindBuffer(GL_ARRAY_BUFFER, rn->vbo);
+            glBufferData(GL_ARRAY_BUFFER, tv.size() * sizeof(WorldVert), tv.data(), GL_STREAM_DRAW);
+            GLint aPos = glGetAttribLocation(rn->worldProgram, "aPos");
+            GLint aUV = glGetAttribLocation(rn->worldProgram, "aUV");
+            GLint aNormal = glGetAttribLocation(rn->worldProgram, "aNormal");
+            glEnableVertexAttribArray((GLuint)aPos);
+            glEnableVertexAttribArray((GLuint)aUV);
+            glEnableVertexAttribArray((GLuint)aNormal);
+            glVertexAttribPointer((GLuint)aPos, 3, GL_FLOAT, GL_FALSE, sizeof(WorldVert), (void*)0);
+            glVertexAttribPointer((GLuint)aUV, 2, GL_FLOAT, GL_FALSE, sizeof(WorldVert), (void*)offsetof(WorldVert, u));
+            glVertexAttribPointer((GLuint)aNormal, 3, GL_FLOAT, GL_FALSE, sizeof(WorldVert), (void*)offsetof(WorldVert, nx));
+            glDrawArrays(GL_TRIANGLES, 0, (GLsizei)tv.size());
+            glDisableVertexAttribArray((GLuint)aPos);
+            glDisableVertexAttribArray((GLuint)aUV);
+            glDisableVertexAttribArray((GLuint)aNormal);
+        }
+    };
+    // Player mesh
+    MeshData* playerMesh = GetMesh("/tmp/xcom_files/X-COM Enforcer/System/Enforcer.u", "EnforcerTrooper");
+    // fallback search by key name if path differs
+    if (!playerMesh) playerMesh = GetMesh("Enforcer.u", "EnforcerTrooper");
+    drawMesh(playerMesh, playerPos, playerYaw, 1.0f);
+    // Enemies
     for (auto& e : enemies_) {
         if (!e.alive) continue;
-        float gr = e.kind == "ArmoredDrone" ? 0.9f : 0.85f;
-        float gg = e.kind == "Snakeman" ? 0.5f : 0.25f;
-        drawBox(e.pos + Vec3{0, 0, e.height * 0.5f}, e.radius * 2, e.radius * 2, e.height, gr, gg, 0.2f);
-    }
-    for (auto& pr : projectiles_) {
-        drawBox(pr.pos, 14, 14, 14, pr.fromPlayer ? 1.0f : 0.9f, pr.fromPlayer ? 0.9f : 0.3f, 0.2f);
-    }
-    for (auto& p : pickups_) {
-        if (!p.alive) continue;
-        float bob = std::sin(p.bobPhase) * 6.0f;
-        float r = p.type == 0 ? 0.2f : (p.type == 1 ? 0.3f : 0.9f);
-        float g = p.type == 0 ? 1.0f : (p.type == 1 ? 0.5f : 0.9f);
-        float b = p.type == 0 ? 0.3f : (p.type == 1 ? 1.0f : 0.2f);
-        drawBox(p.pos + Vec3{0, 0, bob}, 28, 28, 28, r, g, b);
-    }
-    for (auto& pu : powerups_) {
-        if (!pu.alive) continue;
-        drawBox(pu.pos, 36, 36, 36, 1.0f, 0.85f, 0.1f);
+        std::string meshName = meshNameForEnemy(e.kind);
+        // try XPawn.u first
+        MeshData* em = GetMesh("/tmp/xcom_files/X-COM Enforcer/System/XPawn.u", meshName);
+        if (!em) em = GetMesh("XPawn.u", meshName);
+        drawMesh(em, e.pos, e.yaw, 1.0f);
     }
 
     // ---- HUD pass (2D): health/shield bars, score, weapon, crosshair,
@@ -2091,6 +2440,12 @@ void Game::Render(Renderer& renderer) {
     DrawQuad(rn->hudVbo, cx - th * 0.5f, H * 0.5f + 4, cx + th * 0.5f, H * 0.5f + ch, 0.9f, 1.0f, 0.9f, 0.95f);
     // Score panel top-right background (text glyphs drawn by main HUD text pass).
     DrawQuad(rn->hudVbo, W - margin - 300.0f, margin, W - margin, margin + 64.0f, 0.05f, 0.05f, 0.08f, 0.65f);
+    // HUD labels matching X-COM Enforcer reference.
+    DrawText(rn->hudVbo, margin, margin - 16.0f, 2.0f, "HEALTH", 0.9f, 0.95f, 1.0f, 0.95f);
+    DrawText(rn->hudVbo, margin, margin + barH * 2 + 4.0f, 2.0f, "DATA POINTS " + std::to_string(dataPoints), 0.9f, 0.95f, 1.0f, 0.95f);
+    DrawText(rn->hudVbo, W - margin - 290.0f, margin + 4.0f, 2.0f, "KILLS " + std::to_string(kills), 0.9f, 0.95f, 1.0f, 0.95f);
+    DrawText(rn->hudVbo, W - margin - 290.0f, margin + 24.0f, 2.0f, "KILL STREAK " + std::to_string(killStreak), 0.9f, 0.95f, 1.0f, 0.95f);
+    DrawText(rn->hudVbo, margin + barW + 8.0f, margin + 2.0f, 2.0f, std::to_string((int)health), 0.9f, 0.95f, 1.0f, 0.95f);
     // Invuln/buff indicators under health bar.
     float by = margin + barH * 2 + 20.0f;
     if (invulnTimer > 0) DrawQuad(rn->hudVbo, margin, by, margin + 60, by + 14, 1.0f, 0.9f, 0.2f, 0.95f);

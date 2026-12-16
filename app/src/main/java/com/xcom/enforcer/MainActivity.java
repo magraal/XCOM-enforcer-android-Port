@@ -27,7 +27,21 @@ public class MainActivity extends android.app.NativeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        try {
+            System.loadLibrary("xcomenforcer");
+        } catch (UnsatisfiedLinkError e) {
+            android.util.Log.e("MainActivity", "Failed to load native library", e);
+            try {
+                android.widget.Toast.makeText(this,
+                        "Failed to load native library: " + e.getMessage(),
+                        android.widget.Toast.LENGTH_LONG).show();
+            } catch (Exception ignored) {
+            }
+            finish();
+            return;
+        }
         super.onCreate(savedInstanceState);
+        ensureStoragePermission();
         applyPreferredRefreshRate();
         if (!hasValidGameFiles()) {
             launchSafPicker();
@@ -42,6 +56,27 @@ public class MainActivity extends android.app.NativeActivity {
             return true;
         }
         return super.dispatchTouchEvent(ev);
+    }
+
+    private void ensureStoragePermission() {
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            // Android 11+: need MANAGE_EXTERNAL_STORAGE to read arbitrary files.
+            if (!android.os.Environment.isExternalStorageManager()) {
+                try {
+                    Intent intent = new Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
+                    intent.setData(android.net.Uri.parse("package:" + getPackageName()));
+                    startActivityForResult(intent, 9999);
+                } catch (Exception e) {
+                    Intent intent = new Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
+                    startActivityForResult(intent, 9999);
+                }
+            }
+        } else if (android.os.Build.VERSION.SDK_INT >= 23) {
+            if (checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{android.Manifest.permission.READ_EXTERNAL_STORAGE}, 9998);
+            }
+        }
     }
 
     /** Called from native code to open the SAF folder picker on demand. */
@@ -140,8 +175,21 @@ public class MainActivity extends android.app.NativeActivity {
     }
 
     @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == 9998) {
+            recreate();
+        }
+    }
+
+    @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == 9999) {
+            // Returned from MANAGE_EXTERNAL_STORAGE settings page.
+            recreate();
+            return;
+        }
         safPickerOpen = false;
         if (requestCode == REQ_SAF_FOLDER && resultCode == Activity.RESULT_OK && data != null) {
             Uri treeUri = data.getData();
@@ -237,7 +285,4 @@ public class MainActivity extends android.app.NativeActivity {
         }
     }
 
-    static {
-        System.loadLibrary("xcomenforcer");
-    }
 }

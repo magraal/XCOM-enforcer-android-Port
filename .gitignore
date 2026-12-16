@@ -8,3 +8,5 @@ local.properties
 limrun_out/
 **/.cxx/
 *.log
+/tmp/ref_enforcer.jpg
+ref_enforcer.jpg

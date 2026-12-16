@@ -26,6 +26,8 @@ find_library(egl-lib EGL)
 find_library(opensles-lib OpenSLES)
 find_library(z-lib z)
 
+target_link_options(xcomenforcer PRIVATE "-Wl,-u,ANativeActivity_onCreate")
+
 target_link_libraries(xcomenforcer
     ${log-lib}
     ${android-lib}

@@ -383,6 +383,25 @@ inline TouchLayout ComputeTouchLayout(float W, float H) {
     return L;
 }
 
+// ------------------------------------------------------------------ Mesh data (UMesh/ULodMesh)
+struct MeshData {
+    int vertexCount = 0;
+    int frameCount = 1;
+    std::vector<uint32_t> packedVerts; // frameCount * vertexCount
+    Vec3 meshScale{1, 1, 1};
+    Vec3 meshOrigin{0, 0, 0};
+    int32_t rotOrigin[3] = {0, 0, 0};
+    struct Wedge { uint16_t iVertex = 0; float u = 0, v = 0; };
+    std::vector<Wedge> wedges;
+    struct Face { uint16_t w[3] = {0, 0, 0}; int materialIndex = 0; };
+    std::vector<Face> faces;
+    struct Mat { uint32_t polyFlags = 0; int textureIndex = 0; };
+    std::vector<Mat> materials;
+    std::vector<int32_t> textureObjs; // object indices into owning package
+    std::string packagePath;
+    bool valid = false;
+};
+
 // -------------------------------------------------------------------- Game
 struct Enemy {
     Vec3 pos;
@@ -433,6 +452,7 @@ struct MapGeometry {
     };
     struct Batch {
         int32_t texObjIdx = 0;
+        uint32_t polyFlags = 0; // Unreal PolyFlags for this surface (PF_Masked etc.)
         uint32_t vertBase = 0; // lowest vertex index in this draw; indices16 are rebased to it
         uint32_t indexOffset = 0; // first index in MapGeometry::indices16
         uint32_t indexCount = 0;
@@ -473,6 +493,8 @@ public:
     float maxShield = 100;
     int32_t score = 0;
     int32_t dataPoints = 0;
+    int32_t kills = 0;
+    int32_t killStreak = 0;
     int weaponIndex = 0;
     float fireCooldown = 0;
     float invulnTimer = 0;
@@ -510,7 +532,7 @@ private:
 
     bool LoadMap(const std::string& path);
     void BuildGeometry();
-    void BuildModelGeometry(Package& pkg, std::map<int32_t, std::vector<uint32_t>>& perTex,
+    void BuildModelGeometry(Package& pkg, std::map<int64_t, std::vector<uint32_t>>& perTex,
                             float& minX, float& minY, float& minZ,
                             float& maxX, float& maxY, float& maxZ,
                             bool bigOnly, int& bigPolys);
@@ -524,9 +546,16 @@ private:
     void UpdatePickups(float dt);
     void RespawnPlayer();
     TextureImage LoadTextureByImport(int32_t objIdx);
+    Package* GetMeshPackage(const std::string& path);
+    bool LoadMesh(const std::string& packagePath, const std::string& meshName, MeshData& out);
+    MeshData* GetMesh(const std::string& packagePath, const std::string& meshName);
+    TextureImage LoadMeshTexture(const std::string& packagePath, int32_t objIdx);
     std::map<int32_t, TextureImage> textureCache_;
     std::map<std::string, std::string> textureFileIndex_; // lower name -> file path
     std::map<std::string, std::unique_ptr<Package>> texPackages_; // loaded .utx cache
+    std::map<std::string, std::unique_ptr<Package>> meshPackages_; // loaded .u cache for meshes
+    std::map<std::string, MeshData> meshCache_; // key: packagePath|meshName
+    std::map<std::string, TextureImage> meshTextureCache_; // key: packagePath|objIdx
     // Packages named as groups in the current map's import list (lowercase
     // outer names after the short-name step). The last-resort name scan
     // only opens these, never the whole index.
