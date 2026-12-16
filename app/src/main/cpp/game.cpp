@@ -444,6 +444,9 @@ const Glyph kGlyphs[] = {
 };
 static const Glyph kGlyphHyphen = {{"     ", "     ", "     ", " ### ", "     ", "     ", "     "}};
 static const Glyph kGlyphSlash = {{"    #", "   # ", "  #  ", " #   ", "#    ", "     ", "     "}};
+static const Glyph kGlyphPeriod = {{"     ", "     ", "     ", "     ", "     ", "  #  ", "  #  "}};
+static const Glyph kGlyphColon = {{"     ", "  #  ", "  #  ", "     ", "  #  ", "  #  ", "     "}};
+static const Glyph kGlyphUnderscore = {{"     ", "     ", "     ", "     ", "     ", "     ", "#####"}};
 
 const Glyph* GlyphFor(char c) {
     if (c >= '0' && c <= '9') return &kGlyphs[c - '0'];
@@ -451,6 +454,9 @@ const Glyph* GlyphFor(char c) {
     if (c >= 'a' && c <= 'z') return &kGlyphs[10 + (c - 'a')];
     if (c == '-') return &kGlyphHyphen;
     if (c == '/') return &kGlyphSlash;
+    if (c == '.') return &kGlyphPeriod;
+    if (c == ':') return &kGlyphColon;
+    if (c == '_') return &kGlyphUnderscore;
     return nullptr;
 }
 void DrawText(GLuint vbo, float x, float yTop, float scale, const std::string& text,
@@ -528,6 +534,15 @@ void Renderer::DrawStatusScreen(const std::string& title, const std::string& lin
         float x1 = barX + std::min(barW - 2.0f, pos + seg);
         if (x1 > x0) DrawQuad(rn->hudVbo, x0, barY + 2, x1, barY + barH - 2, 0.35f, 0.85f, 1.0f, 1.0f);
     }
+    // Folder picker button (touch target handled in main.cpp).
+    float btnX0 = px + 36.0f;
+    float btnY0 = py + panelH - 120.0f;
+    float btnX1 = px + panelW - 36.0f;
+    float btnY1 = py + panelH - 80.0f;
+    DrawQuad(rn->hudVbo, btnX0, btnY0, btnX1, btnY1, 0.20f, 0.45f, 0.95f, 1.0f);
+    DrawQuad(rn->hudVbo, btnX0, btnY0, btnX1, btnY0 + 3.0f, 0.55f, 0.80f, 1.0f, 1.0f);
+    DrawText(rn->hudVbo, btnX0 + 16.0f, btnY0 + 12.0f, lineScale, "SELECT GAME DATA FOLDER", 1.0f, 1.0f, 1.0f, 1.0f);
+
     glDisableVertexAttribArray((GLuint)aPos);
     glDisableVertexAttribArray((GLuint)aColor);
 }

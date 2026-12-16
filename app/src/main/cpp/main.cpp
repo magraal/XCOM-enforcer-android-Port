@@ -20,6 +20,7 @@
 #include <cxxabi.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <fstream>
 #include <exception>
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "XCOM_PORT", __VA_ARGS__)
@@ -154,6 +155,51 @@ int ScoreAssetRoot(const std::string& p) {
     return s;
 }
 
+std::string ReadSavedTreeUri() {
+    const char* paths[] = {
+        "/sdcard/Android/data/com.xcom.enforcer/files/saf_tree_uri.txt",
+        "/sdcard/Android/data/com.xcom.enforcer/files/selected_folder.txt",
+        "/storage/emulated/0/Android/data/com.xcom.enforcer/files/saf_tree_uri.txt",
+        "/storage/emulated/0/Android/data/com.xcom.enforcer/files/selected_folder.txt"
+    };
+    for (const char* p : paths) {
+        std::ifstream f(p);
+        if (!f) continue;
+        std::string line;
+        std::getline(f, line);
+        if (!line.empty()) return line;
+    }
+    return "";
+}
+
+void RequestFolderPicker(AppState* app) {
+    if (!app || !app->activity) return;
+    JNIEnv* env = nullptr;
+    JavaVM* vm = app->activity->vm;
+    bool attached = false;
+    if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
+        if (vm->AttachCurrentThread(&env, nullptr) == JNI_OK) attached = true;
+    }
+    if (!env) return;
+    jclass cls = env->GetObjectClass(app->activity->clazz);
+    jmethodID mid = env->GetMethodID(cls, "requestFolderPicker", "()V");
+    if (mid) env->CallVoidMethod(app->activity->clazz, mid);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (attached) vm->DetachCurrentThread();
+}
+
+bool FolderButtonHit(float x, float y, int W, int H) {
+    float panelW = std::min<float>((float)W * 0.86f, 980.0f);
+    float panelH = std::min<float>((float)H * 0.52f, 420.0f);
+    float px = ((float)W - panelW) * 0.5f;
+    float py = ((float)H - panelH) * 0.42f;
+    float bx0 = px + 36.0f;
+    float by0 = py + panelH - 120.0f;
+    float bx1 = px + panelW - 36.0f;
+    float by1 = py + panelH - 80.0f;
+    return x >= bx0 && x <= bx1 && y >= by0 && y <= by1;
+}
+
 // NOTE: this runs on the Java main thread, which is permanently attached to
 // the VM. Never call DetachCurrentThread here: ART aborts with
 // "attempting to detach while still running code".
@@ -251,7 +297,11 @@ void* LoadThreadMain(void* arg) {
     SetStatusLine(app, "Searching for X-COM Enforcer files");
     app->game.SetProgressCallback([app](const std::string& m) { SetStatusLine(app, m); });
     if (app->assetRoot.empty()) {
-        SetStatusLine(app, "No game files found - place files in /sdcard/XCOMEnforcer");
+        std::string saved = ReadSavedTreeUri();
+        std::string msg = "No game files found.\n";
+        if (!saved.empty()) msg += "Selected: " + saved + "\n";
+        msg += "Tap SELECT GAME DATA FOLDER.\nPresets: /sdcard/XCOMEnforcer, /sdcard/Download";
+        SetStatusLine(app, msg);
         Logger::Inst().Log("main", "loading skipped: no asset root");
         app->loadOk = false;
         app->loadDone = true;
@@ -347,6 +397,11 @@ void ProcessTouchLocked(AppState* app, int action, int pointerId, float x, float
     bool cancel = (action == AMOTION_EVENT_ACTION_CANCEL);
 
     if (down) {
+        // Folder picker button on the launcher/status screen.
+        if (!app->gameInited && FolderButtonHit(x, y, W, H)) {
+            RequestFolderPicker(app);
+            return;
+        }
         // Buttons first (right half / top-right). A finger on a button
         // never starts an aim drag.
         if (inCircle(x, y, L.pauseX, L.pauseY, L.pauseR)) { app->pausePtr = pointerId; app->pausePulse = true; return; }
@@ -872,10 +927,16 @@ extern "C" void ANativeActivity_onCreate(ANativeActivity* activity, void* savedS
     // loading thread while the render thread shows the status screen.
     std::string assetSearchLog;
     app->assetRoot = ResolveAssetRoot(activity, &assetSearchLog);
-    if (app->assetRoot.empty())
-        SetStatusLine(app, "No game files found.\n" + assetSearchLog + "Put files in /sdcard/XCOMEnforcer");
-    else
+    std::string savedUri = ReadSavedTreeUri();
+    if (app->assetRoot.empty()) {
+        std::string msg = "No game files found.\n";
+        if (!savedUri.empty()) msg += "Selected: " + savedUri + "\n";
+        msg += assetSearchLog;
+        msg += "Tap SELECT GAME DATA FOLDER.\nPresets: /sdcard/XCOMEnforcer, /sdcard/Download";
+        SetStatusLine(app, msg);
+    } else {
         SetStatusLine(app, "Searching for X-COM Enforcer files");
+    }
 
     // Start the uncapped render/game loop on its own thread and return so the
     // Java main thread can deliver window/input callbacks.

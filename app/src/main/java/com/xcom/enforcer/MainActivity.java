@@ -1,7 +1,9 @@
 package com.xcom.enforcer;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
@@ -11,6 +13,7 @@ import android.view.WindowManager;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.FileWriter;
 import java.io.InputStream;
 import java.io.OutputStream;
 
@@ -18,6 +21,8 @@ import java.io.OutputStream;
 public class MainActivity extends android.app.NativeActivity {
 
     private static final int REQ_SAF_FOLDER = 4242;
+    private static final String PREFS = "xcom_enforcer_prefs";
+    private static final String KEY_TREE_URI = "tree_uri";
     private volatile boolean safPickerOpen = false;
 
     @Override
@@ -37,6 +42,21 @@ public class MainActivity extends android.app.NativeActivity {
             return true;
         }
         return super.dispatchTouchEvent(ev);
+    }
+
+    /** Called from native code to open the SAF folder picker on demand. */
+    public void requestFolderPicker() {
+        runOnUiThread(() -> {
+            if (safPickerOpen) return;
+            safPickerOpen = true;
+            launchSafPicker();
+        });
+    }
+
+    /** Persisted SAF tree URI (may be null). */
+    public String getSavedTreeUri() {
+        SharedPreferences sp = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        return sp.getString(KEY_TREE_URI, null);
     }
 
     /** Request the highest supported refresh rate (120Hz/144Hz+). */
@@ -79,8 +99,6 @@ public class MainActivity extends android.app.NativeActivity {
             if (c == null) continue;
             File root = new File(c);
             if (hasMapFiles(root, 6)) return true;
-            // Also accept a folder that contains System/Texture data even if
-            // maps are nested deeper than the quick scan.
             File system = new File(root, "System");
             if (system.isDirectory()) return true;
         }
@@ -108,6 +126,13 @@ public class MainActivity extends android.app.NativeActivity {
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
                     | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                     | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            String saved = getSavedTreeUri();
+            if (saved != null) {
+                try {
+                    intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, Uri.parse(saved));
+                } catch (Exception ignored) {
+                }
+            }
             startActivityForResult(intent, REQ_SAF_FOLDER);
         } catch (Exception ignored) {
             safPickerOpen = false;
@@ -127,15 +152,32 @@ public class MainActivity extends android.app.NativeActivity {
                             Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
                 } catch (Exception ignored) {
                 }
+                // Persist in SharedPreferences.
+                try {
+                    getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                            .edit().putString(KEY_TREE_URI, treeUri.toString()).apply();
+                } catch (Exception ignored) {
+                }
+                // Persist to a text file native code can read.
+                try {
+                    File ext = getExternalFilesDir(null);
+                    if (ext != null) {
+                        File hint = new File(ext, "saf_tree_uri.txt");
+                        FileWriter w = new FileWriter(hint);
+                        w.write(treeUri.toString());
+                        w.close();
+                        File sel = new File(ext, "selected_folder.txt");
+                        FileWriter w2 = new FileWriter(sel);
+                        w2.write(treeUri.toString());
+                        w2.close();
+                    }
+                } catch (Exception ignored) {
+                }
                 try {
                     File ext = getExternalFilesDir(null);
                     if (ext != null) {
                         File dest = new File(ext, "XCOMEnforcer");
                         dest.mkdirs();
-                        File hint = new File(ext, "saf_tree_uri.txt");
-                        java.io.FileWriter w = new java.io.FileWriter(hint);
-                        w.write(treeUri.toString());
-                        w.close();
                         new Thread(() -> {
                             try {
                                 copyTree(treeUri, dest);
