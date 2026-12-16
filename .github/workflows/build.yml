@@ -25,11 +25,7 @@ jobs:
       - name: Build universal debug and release APKs for all ABIs
         run: |
           export ANDROID_SDK_ROOT=$ANDROID_HOME
-          export ANDROID_ABIS="armeabi-v7a arm64-v8a x86_64"
-          ./gradlew assembleDebug assembleRelease --no-daemon \
-            -Pandroid.externalNativeBuild.cmake.arguments="-DANDROID_ABI=armeabi-v7a -DANDROID_ABI=arm64-v8a -DANDROID_ABI=x86_64"
-        env:
-          ANDROID_ABIS: armeabi-v7a arm64-v8a x86_64
+          ./gradlew assembleDebug assembleRelease --no-daemon
 
       - name: Upload debug APK (armeabi-v7a + arm64-v8a + x86_64)
         uses: actions/upload-artifact@v4
